@@ -368,7 +368,22 @@ class VoiceLockEngine:
             else:
                 return
         elif seg.is_overlap:
-            return
+            # Cold-start discovery under background music or crosstalk:
+            # Don't silently drop speech! Attribute to the dominant discovered speaker
+            # so live captions still flow even before the user taps Lock.
+            all_ids = [s.speaker_id for s in self.registry.list_speakers()]
+            if all_ids and speaker_id is None:
+                cand_match = await asyncio.to_thread(
+                    self.registry.score_targets,
+                    seg.pcm16,
+                    all_ids,
+                    sample_rate=seg.sample_rate,
+                    threshold=0.42,
+                )
+                if cand_match.is_target_match and cand_match.best_speaker_id is not None:
+                    speaker_id = cand_match.best_speaker_id
+            if speaker_id is None:
+                return
 
         if speaker_id is None:
             return
