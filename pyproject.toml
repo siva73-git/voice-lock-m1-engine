@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-lock-m1-engine"
+version = "0.1.0"
+description = "M1 Pro local real-time audio hub, cold-start speaker discovery, Voicebook, and GPT Realtime translation engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=14.0",
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.1",
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+voice-lock-m1-engine = "voice_lock_m1_engine.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

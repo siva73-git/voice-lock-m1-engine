@@ -1,0 +1,554 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from fastapi import WebSocket
+from realtime_audio_frontend import AudioFrontend, FrontendConfig, SpeechSegment
+from voiceprint_registry import AudioSegmentInput, RegistryConfig, SnippetClip, VoicebookStore, VoiceprintRegistry
+
+from .config import EngineSettings
+from .protocol import VL1AFrame, make_envelope, now_ms
+from .translator import MockTranslator, OpenAIRealtimeTranslator, TranslatorBackend
+
+logger = logging.getLogger("voice_lock_m1_engine.engine")
+
+
+@dataclass(slots=True)
+class ConnectedClient:
+    ws: WebSocket
+    role: str  # "iphone" | "dashboard" | "client"
+
+
+@dataclass(slots=True)
+class PriorityJob:
+    utterance_id: str
+    speaker_id: str
+    speaker_name: str
+    pcm16: bytes
+    sample_rate: int
+    enqueued_at: float
+
+
+@dataclass(slots=True)
+class BackgroundJob:
+    utterance_id: str
+    speaker_id: str
+    speaker_name: str
+    pcm16: bytes
+    sample_rate: int
+    enqueued_at: float
+    ready_at: float
+
+
+class VoiceLockEngine:
+    """
+    M1 Pro v1.0 Local Split-Compute Orchestrator:
+      iPhone VL1A PCM16 -> AudioFrontend (GTCRN + Silero + Pyannote 3.0)
+                        -> VoiceprintRegistry (3D-Speaker CAM++ + Voicebook + Snippets)
+                        -> Priority Lane (GPT Realtime streaming translations)
+                        -> Background Lane (delayed gpt-audio-mini translations)
+                        -> Broadcasts v1.0 protocol events to iPhone & Lovable Dashboard
+    """
+
+    def __init__(
+        self,
+        settings: EngineSettings,
+        *,
+        frontend_config: FrontendConfig | None = None,
+        registry_config: RegistryConfig | None = None,
+        translator: TranslatorBackend | None = None,
+    ) -> None:
+        self.settings = settings
+        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        self.session_id = f"sess_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+
+        self.frontend = AudioFrontend(frontend_config or FrontendConfig())
+        self.voicebook = VoicebookStore(self.settings.voicebook_path)
+        self.registry = VoiceprintRegistry(registry_config or RegistryConfig(), voicebook=self.voicebook)
+
+        if translator is not None:
+            self.translator = translator
+        elif self.settings.offline_mock_translator or not self.settings.openai_api_key:
+            self.translator = MockTranslator()
+        else:
+            self.translator = OpenAIRealtimeTranslator(
+                api_key=self.settings.openai_api_key,
+                realtime_model=self.settings.realtime_model,
+                background_model=self.settings.background_model,
+                on_status_change=self._on_translator_status,
+            )
+
+        self._clients: dict[int, ConnectedClient] = {}
+        self._locked_speaker_ids: list[str] = []
+        self._snippets: dict[str, SnippetClip] = {}
+        self._recent_translations: deque[dict[str, Any]] = deque(maxlen=40)
+        self._recent_backgrounds: deque[dict[str, Any]] = deque(maxlen=30)
+
+        self._audio_lock = asyncio.Lock()
+        self._priority_queue: asyncio.Queue[PriorityJob] = asyncio.Queue(maxsize=16)
+        self._bg_queue: asyncio.Queue[BackgroundJob] = asyncio.Queue(maxsize=32)
+        self._workers: list[asyncio.Task[None]] = []
+        self._utt_seq = 0
+        self._bg_seq = 0
+        self._frames_received = 0
+        self._segments_processed = 0
+
+    @property
+    def mode(self) -> str:
+        return "locked_focus" if self._locked_speaker_ids else "cold_start_discovery"
+
+    @property
+    def iphone_connected(self) -> bool:
+        return any(c.role == "iphone" for c in self._clients.values())
+
+    async def start(self) -> None:
+        await self.translator.start()
+        self._workers = [
+            asyncio.create_task(self._priority_worker(), name="priority-translator"),
+            asyncio.create_task(self._background_worker(), name="background-translator"),
+        ]
+        logger.info(
+            "VoiceLockEngine started (session=%s, denoiser=%s, vad=%s, osd=%s, embedder=%s, translator=%s)",
+            self.session_id,
+            self.frontend.denoiser.name,
+            self.frontend.vad.name,
+            self.frontend.overlap_detector.name,
+            self.registry.embedder.name,
+            self.translator.status,
+        )
+
+    async def stop(self) -> None:
+        for t in self._workers:
+            t.cancel()
+        if self._workers:
+            await asyncio.gather(*self._workers, return_exceptions=True)
+        self._workers.clear()
+        await self.translator.close()
+
+    async def _on_translator_status(self, _status: str) -> None:
+        await self.broadcast(self._session_state_envelope())
+
+    def get_snippet(self, snippet_id: str) -> SnippetClip | None:
+        return self._snippets.get(snippet_id)
+
+    def state_summary(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "mode": self.mode,
+            "locked_speaker_ids": list(self._locked_speaker_ids),
+            "max_locked": self.settings.max_locked,
+            "iphone_connected": self.iphone_connected,
+            "connected_clients": [c.role for c in self._clients.values()],
+            "m1_engine_status": "healthy",
+            "gpt_live_status": self.translator.status,
+            "frames_received": self._frames_received,
+            "segments_processed": self._segments_processed,
+            "speakers": [sp.to_public_dict() for sp in self.registry.list_speakers()],
+            "voicebook_count": len(self.voicebook.all_records()),
+            "snippets_cached": len(self._snippets),
+        }
+
+    # --- WebSocket Client Lifecycle ---
+
+    async def register_client(self, ws: WebSocket, role: str) -> None:
+        cid = id(ws)
+        was_iphone = self.iphone_connected
+        self._clients[cid] = ConnectedClient(ws=ws, role=role)
+        logger.info("Client connected (role=%s, total=%d)", role, len(self._clients))
+
+        # Send full current snapshot to the newly connected client
+        await self._send_one(ws, self._session_state_envelope())
+        await self._send_one(
+            ws,
+            make_envelope("voicebook_sync", self.session_id, {"entries": self.voicebook.protocol_entries()}),
+        )
+        for sp in self.registry.list_speakers():
+            is_locked = sp.speaker_id in self._locked_speaker_ids
+            lane = "priority" if is_locked else ("background" if self._locked_speaker_ids else "active")
+            await self._send_one(
+                ws,
+                make_envelope(
+                    "speaker_discovered",
+                    self.session_id,
+                    {
+                        "speaker_id": sp.speaker_id,
+                        "display_name": sp.display_name,
+                        "voicebook_id": sp.voicebook_id,
+                        "confidence": round(sp.confidence, 3),
+                        "is_locked": is_locked,
+                        "lane": lane,
+                        "detected_langs": list(sp.detected_langs),
+                    },
+                ),
+            )
+            if sp.best_snippet is not None:
+                await self._send_one(ws, self._snippet_envelope(sp.best_snippet))
+        for msg in self._recent_translations:
+            await self._send_one(ws, msg)
+        for msg in self._recent_backgrounds:
+            await self._send_one(ws, msg)
+
+        if self.iphone_connected != was_iphone:
+            await self.broadcast(self._session_state_envelope())
+
+    async def unregister_client(self, ws: WebSocket) -> None:
+        cid = id(ws)
+        was_iphone = self.iphone_connected
+        client = self._clients.pop(cid, None)
+        if client is not None:
+            logger.info("Client disconnected (role=%s, total=%d)", client.role, len(self._clients))
+            if client.role == "iphone":
+                # Flush any final buffered speech segment when iPhone stops streaming
+                await self.flush_audio()
+        if self.iphone_connected != was_iphone:
+            await self.broadcast(self._session_state_envelope())
+
+    # --- Inbound Binary Audio Path (iPhone VL1A -> Frontend -> Registry -> Translation) ---
+
+    async def handle_vl1a_frame(self, frame: VL1AFrame) -> None:
+        self._frames_received += 1
+        if not frame.pcm16:
+            return
+        async with self._audio_lock:
+            result = await asyncio.to_thread(self.frontend.push, frame.pcm16)
+            for seg in result.segments:
+                await self._process_speech_segment(seg)
+
+    async def flush_audio(self) -> None:
+        async with self._audio_lock:
+            segments = await asyncio.to_thread(self.frontend.flush)
+            for seg in segments:
+                await self._process_speech_segment(seg)
+
+    async def _process_speech_segment(self, seg: SpeechSegment) -> None:
+        self._segments_processed += 1
+        seg_input = AudioSegmentInput(
+            pcm16=seg.pcm16,
+            sample_rate=seg.sample_rate,
+            segment_id=seg.segment_id,
+            start_ms=seg.start_ms,
+            end_ms=seg.end_ms,
+            duration_ms=seg.duration_ms,
+            is_overlap=seg.is_overlap,
+            overlap_score=seg.overlap_score,
+            snr_db=seg.snr_db,
+        )
+        ingest_res = await asyncio.to_thread(self.registry.ingest, seg_input)
+
+        # Broadcast any discovery / update / snippet events from VoiceprintRegistry
+        for ev in ingest_res.events:
+            payload = dict(ev.payload)
+            if ev.event == "speaker_discovered":
+                sp_id = str(payload["speaker_id"])
+                is_locked = sp_id in self._locked_speaker_ids
+                payload["is_locked"] = is_locked
+                payload["lane"] = "priority" if is_locked else ("background" if self._locked_speaker_ids else "active")
+            elif ev.event == "speaker_updated":
+                # If a locked speaker ID was merged into a survivor, migrate the lock cleanly
+                merged_from = payload.get("merged_from") or []
+                survivor_id = str(payload["speaker_id"])
+                if merged_from:
+                    changed = False
+                    for old_id in merged_from:
+                        if old_id in self._locked_speaker_ids:
+                            self._locked_speaker_ids.remove(old_id)
+                            if survivor_id not in self._locked_speaker_ids:
+                                self._locked_speaker_ids.append(survivor_id)
+                            changed = True
+                    if changed:
+                        await self.broadcast(self._session_state_envelope())
+            elif ev.event == "snippet_ready":
+                sp_id = str(payload["speaker_id"])
+                clip = self.registry.get_snippet(sp_id)
+                if clip is not None:
+                    self._snippets[clip.snippet_id] = clip
+                    payload["snippet_id"] = clip.snippet_id
+                    payload["audio_url"] = f"/api/snippets/{clip.snippet_id}.wav"
+
+            await self.broadcast(make_envelope(ev.event, self.session_id, payload))
+
+        # Decide translation routing: Priority Lane vs Delayed Background Lane
+        speaker_id = ingest_res.speaker_id
+        if seg.is_overlap and self._locked_speaker_ids:
+            # Even during overlap, score against locked priority speakers so we don't drop locked speech
+            target_match = await asyncio.to_thread(
+                self.registry.score_targets,
+                seg.pcm16,
+                self._locked_speaker_ids,
+                sample_rate=seg.sample_rate,
+                threshold=0.46,
+            )
+            if target_match.is_target_match and target_match.best_speaker_id is not None:
+                speaker_id = target_match.best_speaker_id
+            else:
+                return  # Non-locked cross-talk: skip real-time translation
+        elif seg.is_overlap:
+            return
+
+        if speaker_id is None:
+            return
+
+        sp = self.registry.get_speaker(speaker_id)
+        speaker_name = sp.display_name if sp is not None else speaker_id
+
+        if self._locked_speaker_ids:
+            if speaker_id in self._locked_speaker_ids:
+                self._enqueue_priority(speaker_id, speaker_name, seg.pcm16, seg.sample_rate)
+            else:
+                self._enqueue_background(speaker_id, speaker_name, seg.pcm16, seg.sample_rate)
+        elif self.settings.translate_during_cold_start:
+            self._enqueue_priority(speaker_id, speaker_name, seg.pcm16, seg.sample_rate)
+
+    def _enqueue_priority(self, speaker_id: str, speaker_name: str, pcm16: bytes, sample_rate: int) -> None:
+        self._utt_seq += 1
+        job = PriorityJob(
+            utterance_id=f"utt_{self._utt_seq:04d}",
+            speaker_id=speaker_id,
+            speaker_name=speaker_name,
+            pcm16=pcm16,
+            sample_rate=sample_rate,
+            enqueued_at=time.monotonic(),
+        )
+        if self._priority_queue.full():
+            try:
+                self._priority_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        self._priority_queue.put_nowait(job)
+
+    def _enqueue_background(self, speaker_id: str, speaker_name: str, pcm16: bytes, sample_rate: int) -> None:
+        self._bg_seq += 1
+        now = time.monotonic()
+        job = BackgroundJob(
+            utterance_id=f"bg_{self._bg_seq:04d}",
+            speaker_id=speaker_id,
+            speaker_name=speaker_name,
+            pcm16=pcm16,
+            sample_rate=sample_rate,
+            enqueued_at=now,
+            ready_at=now + self.settings.background_delay_s,
+        )
+        if self._bg_queue.full():
+            try:
+                self._bg_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        self._bg_queue.put_nowait(job)
+
+    # --- Async Translation Workers ---
+
+    async def _priority_worker(self) -> None:
+        while True:
+            job = await self._priority_queue.get()
+            try:
+                lane = "priority" if job.speaker_id in self._locked_speaker_ids else "active"
+
+                async def _on_delta(partial_text: str, lang: str) -> None:
+                    elapsed_ms = int(round((time.monotonic() - job.enqueued_at) * 1000))
+                    env = make_envelope(
+                        "translation_update",
+                        self.session_id,
+                        {
+                            "utterance_id": job.utterance_id,
+                            "speaker_id": job.speaker_id,
+                            "lane": lane,
+                            "source_lang": lang,
+                            "english_text": partial_text,
+                            "is_final": False,
+                            "latency_ms": elapsed_ms,
+                        },
+                    )
+                    await self.broadcast(env)
+
+                res = await self.translator.translate_priority(
+                    job.pcm16,
+                    sample_rate=job.sample_rate,
+                    speaker_hint=job.speaker_name,
+                    on_delta=_on_delta,
+                )
+                if res.english_text and res.source_lang != "none":
+                    self._update_speaker_lang(job.speaker_id, res.source_lang)
+                    env = make_envelope(
+                        "translation_update",
+                        self.session_id,
+                        {
+                            "utterance_id": job.utterance_id,
+                            "speaker_id": job.speaker_id,
+                            "lane": lane,
+                            "source_lang": res.source_lang,
+                            "english_text": res.english_text,
+                            "is_final": True,
+                            "latency_ms": res.latency_ms,
+                        },
+                    )
+                    self._recent_translations.append(env)
+                    await self.broadcast(env)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Priority translation worker error: %s", exc)
+            finally:
+                self._priority_queue.task_done()
+
+    async def _background_worker(self) -> None:
+        while True:
+            job = await self._bg_queue.get()
+            try:
+                wait_s = job.ready_at - time.monotonic()
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+                res = await self.translator.translate_background(
+                    job.pcm16,
+                    sample_rate=job.sample_rate,
+                    speaker_hint=job.speaker_name,
+                )
+                if res.english_text and res.source_lang != "none":
+                    self._update_speaker_lang(job.speaker_id, res.source_lang)
+                    delay_s = round(time.monotonic() - job.enqueued_at, 1)
+                    env = make_envelope(
+                        "background_update",
+                        self.session_id,
+                        {
+                            "utterance_id": job.utterance_id,
+                            "speaker_id": job.speaker_id,
+                            "lane": "background",
+                            "buffer_delay_s": delay_s,
+                            "source_lang": res.source_lang,
+                            "english_text": res.english_text,
+                            "is_final": True,
+                        },
+                    )
+                    self._recent_backgrounds.append(env)
+                    await self.broadcast(env)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Background translation worker error: %s", exc)
+            finally:
+                self._bg_queue.task_done()
+
+    def _update_speaker_lang(self, speaker_id: str, lang: str) -> None:
+        if lang not in ("yue", "zh", "en"):
+            return
+        sp = self.registry.get_speaker(speaker_id)
+        if sp is not None and lang not in sp.detected_langs:
+            sp.detected_langs.append(lang)
+
+    # --- Inbound JSON Control Events (iPhone & Lovable Dashboard -> Engine) ---
+
+    async def handle_control_event(self, message: dict[str, Any]) -> None:
+        event = str(message.get("event", ""))
+        payload = message.get("payload") or {}
+
+        if event == "lock_speaker":
+            sp_id = str(payload.get("speaker_id", ""))
+            if not sp_id or self.registry.get_speaker(sp_id) is None:
+                return
+            if sp_id not in self._locked_speaker_ids:
+                if len(self._locked_speaker_ids) >= self.settings.max_locked:
+                    # Keep max_locked (2) strictly enforced by rejecting or replacing oldest
+                    self._locked_speaker_ids.pop(0)
+                self._locked_speaker_ids.append(sp_id)
+            await self.broadcast(self._session_state_envelope())
+
+        elif event == "unlock_speaker":
+            sp_id = str(payload.get("speaker_id", ""))
+            if sp_id in self._locked_speaker_ids:
+                self._locked_speaker_ids.remove(sp_id)
+            await self.broadcast(self._session_state_envelope())
+
+        elif event == "request_snippet":
+            sp_id = str(payload.get("speaker_id", ""))
+            clip = self.registry.get_snippet(sp_id)
+            if clip is not None:
+                self._snippets[clip.snippet_id] = clip
+                await self.broadcast(self._snippet_envelope(clip))
+
+        elif event == "save_voicebook_entry":
+            sp_id = str(payload.get("speaker_id", ""))
+            vb_id = str(payload.get("voicebook_id") or f"vb_{sp_id.lower()}_{now_ms() % 10000}")
+            name = str(payload.get("name") or sp_id).strip()
+            langs = [str(x) for x in (payload.get("preferred_langs") or ["yue", "en"])]
+            preselected = bool(payload.get("preselected", False))
+            events = self.registry.save_voicebook_entry(
+                speaker_id=sp_id,
+                voicebook_id=vb_id,
+                name=name,
+                preferred_langs=langs,
+                preselected=preselected,
+            )
+            for ev in events:
+                await self.broadcast(make_envelope(ev.event, self.session_id, dict(ev.payload)))
+
+        elif event == "set_preselected_speakers":
+            vb_ids = [str(x) for x in (payload.get("voicebook_ids") or [])]
+            ev = self.registry.set_preselected(vb_ids)
+            await self.broadcast(make_envelope(ev.event, self.session_id, dict(ev.payload)))
+
+        elif event == "reset_session":
+            async with self._audio_lock:
+                self.frontend.reset()
+                self.registry.reset_session()
+                self._locked_speaker_ids.clear()
+                self._snippets.clear()
+                self._recent_translations.clear()
+                self._recent_backgrounds.clear()
+            await self.broadcast(self._session_state_envelope())
+            await self.broadcast(
+                make_envelope("voicebook_sync", self.session_id, {"entries": self.voicebook.protocol_entries()})
+            )
+
+    # --- Helpers ---
+
+    def _session_state_envelope(self) -> dict[str, Any]:
+        return make_envelope(
+            "session_state",
+            self.session_id,
+            {
+                "mode": self.mode,
+                "locked_speaker_ids": list(self._locked_speaker_ids),
+                "max_locked": self.settings.max_locked,
+                "iphone_connected": self.iphone_connected,
+                "m1_engine_status": "healthy",
+                "gpt_live_status": self.translator.status,
+            },
+        )
+
+    def _snippet_envelope(self, clip: SnippetClip) -> dict[str, Any]:
+        return make_envelope(
+            "snippet_ready",
+            self.session_id,
+            {
+                "snippet_id": clip.snippet_id,
+                "speaker_id": clip.speaker_id,
+                "duration_ms": clip.duration_ms,
+                "audio_format": clip.audio_format,
+                "audio_url": f"/api/snippets/{clip.snippet_id}.wav",
+                "audio_base64": None,
+            },
+        )
+
+    async def broadcast(self, message: dict[str, Any]) -> None:
+        if not self._clients:
+            return
+        dead: list[WebSocket] = []
+        for client in list(self._clients.values()):
+            try:
+                await client.ws.send_json(message)
+            except Exception:
+                dead.append(client.ws)
+        for ws in dead:
+            await self.unregister_client(ws)
+
+    @staticmethod
+    async def _send_one(ws: WebSocket, message: dict[str, Any]) -> None:
+        try:
+            await ws.send_json(message)
+        except Exception:
+            pass
