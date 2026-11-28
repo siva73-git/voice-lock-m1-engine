@@ -78,12 +78,14 @@ class BaseContinuousStream:
         self._ws: websockets.ClientConnection | None = None
         self._recv_task: asyncio.Task[None] | None = None
         self._flush_task: asyncio.Task[None] | None = None
+        self._keepalive_task: asyncio.Task[None] | None = None
         self._send_lock = asyncio.Lock()
         self._status = "offline" if not api_key else "connecting"
         self._closed = False
         self._muted = False
         self._pending_pcm24: bytearray = bytearray()
         self._max_pending_bytes = 24_000 * 2 * 2  # ~2s @ 24 kHz during reconnect
+        self._last_push_at: float | None = None
 
         # Live utterance accumulator
         self._out_buf: list[str] = []
@@ -92,6 +94,8 @@ class BaseContinuousStream:
         self._last_speech_frame_at: float | None = None
         self._first_speech_frame_at: float | None = None
         self._last_delta_at: float | None = None
+        self._frames_sent: int = 0
+        self._events_seen: dict[str, int] = {}
 
     @property
     def status(self) -> str:
@@ -125,14 +129,15 @@ class BaseContinuousStream:
             await self._set_status("degraded")
         self._recv_task = asyncio.create_task(self._recv_loop(), name=f"stream-recv-{self.model_name}")
         self._flush_task = asyncio.create_task(self._pause_flush_loop(), name=f"stream-flush-{self.model_name}")
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop(), name=f"stream-keepalive-{self.model_name}")
         logger.info("Continuous real-time stream ready (provider=%s, model=%s)", self.provider_name, self.model_name)
 
     async def close(self) -> None:
         self._closed = True
-        for t in (self._flush_task, self._recv_task):
+        for t in (self._flush_task, self._recv_task, self._keepalive_task):
             if t is not None:
                 t.cancel()
-        for t in (self._flush_task, self._recv_task):
+        for t in (self._flush_task, self._recv_task, self._keepalive_task):
             if t is not None:
                 try:
                     await t
@@ -140,6 +145,7 @@ class BaseContinuousStream:
                     pass
         self._flush_task = None
         self._recv_task = None
+        self._keepalive_task = None
         if self._ws is not None:
             try:
                 await self._ws.send(json.dumps({"type": "session.close"}))
@@ -170,6 +176,7 @@ class BaseContinuousStream:
         if not pcm24:
             return
         now = time.monotonic()
+        self._last_push_at = now
         if is_speech:
             if self._first_speech_frame_at is None:
                 self._first_speech_frame_at = now
@@ -188,16 +195,42 @@ class BaseContinuousStream:
                 if self._pending_pcm24:
                     pending = bytes(self._pending_pcm24)
                     self._pending_pcm24.clear()
-                    # Flush pending in 200ms chunks
+                    # Pace reconnect flush near realtime — GPT-Live rate-limits bursts >~5s
                     for off in range(0, len(pending), 9600):
                         await ws.send(
                             json.dumps(self._append_event_payload(base64.b64encode(pending[off : off + 9600]).decode("ascii")))
                         )
+                        self._frames_sent += 1
+                        if off + 9600 < len(pending):
+                            await asyncio.sleep(0.18)
                 await ws.send(json.dumps(self._append_event_payload(base64.b64encode(pcm24).decode("ascii"))))
+                self._frames_sent += 1
             except Exception as exc:
                 logger.debug("Continuous stream send error (%s): %s", self.model_name, exc)
                 self._ws = None
                 self._pending_pcm24.extend(pcm24)
+
+    async def _keepalive_loop(self) -> None:
+        """Send silence when the iPhone pauses so Live doesn't idle-close (~30s)."""
+        silence_200ms = b"\x00" * 9600  # 200ms @ 24 kHz PCM16
+        while not self._closed:
+            await asyncio.sleep(0.2)
+            if self._muted or self._ws is None:
+                continue
+            last = self._last_push_at
+            if last is not None and (time.monotonic() - last) < 0.35:
+                continue
+            async with self._send_lock:
+                ws = self._ws
+                if ws is None or ws.close_code is not None:
+                    continue
+                try:
+                    await ws.send(
+                        json.dumps(self._append_event_payload(base64.b64encode(silence_200ms).decode("ascii")))
+                    )
+                    self._last_push_at = time.monotonic()
+                except Exception:
+                    self._ws = None
 
     def _current_latency_ms(self) -> int:
         now = time.monotonic()
@@ -207,7 +240,7 @@ class BaseContinuousStream:
         return max(50, int(round((now - ref) * 1000)))
 
     async def _finalize_current_utterance(self) -> None:
-        text = "".join(self._out_buf).strip()
+        text = "".join(self._out_buf).strip() or "".join(self._in_buf).strip()
         if not text:
             self._out_buf.clear()
             self._in_buf.clear()
@@ -215,7 +248,7 @@ class BaseContinuousStream:
             self._last_delta_at = None
             return
         src = "".join(self._in_buf).strip() or None
-        lang = map_elevenlabs_lang("", src) if src else "yue"
+        lang = map_elevenlabs_lang("", src) if src else "en"
         wav_bytes: bytes | None = None
         if self._audio_chunks:
             voiced = _trim_voiced_pcm24(self._audio_chunks)
@@ -289,6 +322,7 @@ class BaseContinuousStream:
                 continue
 
             et = msg.get("type", "")
+            self._events_seen[et] = self._events_seen.get(et, 0) + 1
             if et == "error":
                 err = msg.get("error") or {}
                 code = err.get("code")
@@ -297,7 +331,12 @@ class BaseContinuousStream:
                 else:
                     logger.warning("Continuous stream error (%s): %s", self.model_name, err)
             elif et == "session.closed":
-                logger.info("Continuous stream session.closed (%s) — reconnecting", self.model_name)
+                logger.info(
+                    "Continuous stream session.closed (%s) — reconnecting (sent=%d events=%s)",
+                    self.model_name,
+                    self._frames_sent,
+                    dict(list(self._events_seen.items())[:8]),
+                )
                 try:
                     await ws.close()
                 except Exception:
@@ -308,6 +347,23 @@ class BaseContinuousStream:
                 delta = msg.get("delta") or ""
                 if delta:
                     self._in_buf.append(delta)
+                    # If Live hears English but stays silent on output, still surface captions
+                    # from the input transcript so the UI is never blank.
+                    if not self._out_buf:
+                        text_so_far = "".join(self._in_buf).strip()
+                        if text_so_far:
+                            self._last_delta_at = time.monotonic()
+                            await self._on_caption(
+                                StreamCaptionEvent(
+                                    english_text=text_so_far,
+                                    source_text=text_so_far,
+                                    source_lang=map_elevenlabs_lang("", text_so_far),
+                                    is_final=False,
+                                    latency_ms=self._current_latency_ms(),
+                                    provider=self.provider_name,
+                                    model=self.model_name,
+                                )
+                            )
             elif et == "session.output_transcript.delta":
                 delta = msg.get("delta") or ""
                 if not delta:

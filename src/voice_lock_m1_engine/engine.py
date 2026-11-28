@@ -108,6 +108,8 @@ class VoiceLockEngine:
         self._active_speaker_id: str | None = None
         self._stream_utt_id: str | None = None
         self._stream_speech_hangover_frames: int = 0
+        self._last_stream_caption_at: float = 0.0
+        self._stream_caption_count: int = 0
 
         self._clients: dict[int, ConnectedClient] = {}
         self._locked_speaker_ids: list[str] = []
@@ -381,22 +383,20 @@ class VoiceLockEngine:
         async with self._audio_lock:
             result = await asyncio.to_thread(self.frontend.push, frame.pcm16)
 
-        # Continuous simultaneous interpretation: feed ONLY foreground speech (+ short hangover)
-        # into the persistent Live/Translate session. Feeding loud background music continuously
-        # triggers rate-limit drops, session kills, and ghost speaker minting.
+        # Continuous simultaneous interpretation: always feed real denoised PCM.
+        # Speech-gating to silence starved Live (registry still saw segments → name OK,
+        # captions dark). Live instructions already ignore music/noise.
         if self._live_stream is not None:
             feed_pcm = result.denoised_pcm16 or frame.pcm16
-            if result.active_speech:
-                self._stream_speech_hangover_frames = 3  # ~750ms of trailing audio after speech
-                if self._locked_speaker_ids and self._active_speaker_id is not None:
-                    should_mute = self._active_speaker_id not in self._locked_speaker_ids
-                    await self._live_stream.set_muted(should_mute)
-                else:
-                    await self._live_stream.set_muted(False)
-                await self._live_stream.push_pcm16(feed_pcm, sample_rate=frame.sample_rate, is_speech=True)
-            elif self._stream_speech_hangover_frames > 0:
-                self._stream_speech_hangover_frames -= 1
-                await self._live_stream.push_pcm16(feed_pcm, sample_rate=frame.sample_rate, is_speech=False)
+            # Never mute based on last attributed speaker — a ghost SPK_N would
+            # permanently silence captions for the locked user.
+            await self._live_stream.set_muted(False)
+            if feed_pcm:
+                await self._live_stream.push_pcm16(
+                    feed_pcm,
+                    sample_rate=frame.sample_rate,
+                    is_speech=bool(result.active_speech),
+                )
 
         for seg in result.segments:
             await self._process_speech_segment(seg)
@@ -405,6 +405,15 @@ class VoiceLockEngine:
         """Broadcast live word-by-word captions from continuous GPT-Live-1.1 / gpt-realtime-translate."""
         if not ev.english_text:
             return
+        self._last_stream_caption_at = time.monotonic()
+        self._stream_caption_count += 1
+        if self._stream_caption_count <= 3 or ev.is_final:
+            logger.info(
+                "Live caption (%s final=%s): %s",
+                ev.model,
+                ev.is_final,
+                ev.english_text[:120],
+            )
 
         # Choose the active speaker for attribution
         speakers = self.registry.list_speakers()
@@ -457,8 +466,10 @@ class VoiceLockEngine:
             self._recent_translations.append(env)
         await self.broadcast(env)
 
-        # Mirror cold-start finals to Background panel (avoid flooding with every partial token).
-        if lane != "priority" and ev.is_final:
+        # Cold-start: keep Background panel in sync with the live stream (upsert by utterance_id)
+        # so users who expand background aren't stuck on the first final while the speaker
+        # card (primary) continues. Locked speakers stay priority-only.
+        if lane != "priority":
             bg_env = make_envelope(
                 "background_update",
                 self.session_id,
@@ -469,12 +480,13 @@ class VoiceLockEngine:
                     "buffer_delay_s": round(ev.latency_ms / 1000.0, 1),
                     "source_lang": ev.source_lang,
                     "english_text": ev.english_text,
-                    "is_final": True,
+                    "is_final": ev.is_final,
                     "translator_provider": ev.provider,
                     "translator_model": ev.model,
                 },
             )
-            self._recent_backgrounds.append(bg_env)
+            if ev.is_final:
+                self._recent_backgrounds.append(bg_env)
             await self.broadcast(bg_env)
 
     async def flush_audio(self) -> None:
@@ -566,12 +578,24 @@ class VoiceLockEngine:
         sp = self.registry.get_speaker(speaker_id)
         speaker_name = sp.display_name if sp is not None else speaker_id
 
-        # When continuous real-time streaming is active (gpt-live-1.1 or gpt-realtime-translate),
-        # priority / cold-start translations already stream word-by-word via `_live_stream`.
-        # Only enqueue unlocked background speakers during locked_focus!
+        # Continuous Live owns low-latency captions when healthy AND recently emitting.
+        # If Live is dark (reconnect, starved audio, no deltas), fall through to batch
+        # so the speaker card / background never stay empty while identity works.
         if self._live_stream is not None:
+            stream_ok = self._live_stream.status == "connected"
+            recent_caption = (time.monotonic() - self._last_stream_caption_at) < 4.0
             if self._locked_speaker_ids and speaker_id not in self._locked_speaker_ids:
                 self._enqueue_background(speaker_id, speaker_name, seg.pcm16, seg.sample_rate)
+                return
+            if stream_ok and recent_caption:
+                return
+            # Live quiet/degraded — batch priority so captions still appear
+            if self._locked_speaker_ids:
+                if speaker_id in self._locked_speaker_ids:
+                    self._enqueue_priority(speaker_id, speaker_name, seg.pcm16, seg.sample_rate)
+                return
+            if self.settings.translate_during_cold_start:
+                self._enqueue_priority(speaker_id, speaker_name, seg.pcm16, seg.sample_rate)
             return
 
         if self._locked_speaker_ids:
@@ -835,6 +859,9 @@ class VoiceLockEngine:
                 self._recent_backgrounds.clear()
                 self._active_speaker_id = None
                 self._stream_utt_id = None
+                self._last_stream_caption_at = 0.0
+                self._stream_caption_count = 0
+                self._stream_speech_hangover_frames = 0
             if self._live_stream is not None:
                 await self._live_stream.reset_buffers()
             await self.broadcast(self._session_state_envelope())
