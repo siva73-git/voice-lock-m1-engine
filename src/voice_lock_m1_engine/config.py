@@ -7,7 +7,7 @@ from typing import Literal
 
 from dotenv import load_dotenv
 
-TranslatorProvider = Literal["openai", "elevenlabs", "mock"]
+TranslatorProvider = Literal["openai", "realtime_translate", "elevenlabs", "mock"]
 
 
 @dataclass(slots=True)
@@ -17,10 +17,11 @@ class EngineSettings:
     data_dir: Path = Path("./data")
     translator_provider: TranslatorProvider = "openai"
 
-    # OpenAI GPT-Live-1.1 (primary speech-to-speech translator + native voice) + fallbacks
+    # OpenAI GPT-Live-1.1 & GPT-Realtime-Translate (continuous simultaneous streaming) + fallbacks
     openai_api_key: str = ""
     live_model: str = "gpt-live-1.1"
     live_voice: str = "marin"
+    realtime_translate_model: str = "gpt-realtime-translate"
     realtime_model: str = "gpt-realtime"
     background_model: str = "gpt-audio-mini"
     text_translate_model: str = "gpt-4o-mini"
@@ -53,7 +54,9 @@ class EngineSettings:
             load_dotenv(override=False)
 
         raw_provider = os.environ.get("VOICE_LOCK_TRANSLATOR", "openai").strip().lower()
-        provider: TranslatorProvider = raw_provider if raw_provider in ("openai", "elevenlabs", "mock") else "openai"
+        provider: TranslatorProvider = (
+            raw_provider if raw_provider in ("openai", "realtime_translate", "elevenlabs", "mock") else "openai"
+        )
         offline = os.environ.get("VOICE_LOCK_OFFLINE_MOCK", "").lower() in ("1", "true", "yes")
         if offline:
             provider = "mock"
@@ -66,6 +69,8 @@ class EngineSettings:
             openai_api_key=os.environ.get("OPENAI_API_KEY", "").strip(),
             live_model=os.environ.get("VOICE_LOCK_LIVE_MODEL", "gpt-live-1.1").strip() or "gpt-live-1.1",
             live_voice=os.environ.get("VOICE_LOCK_LIVE_VOICE", "marin").strip() or "marin",
+            realtime_translate_model=os.environ.get("VOICE_LOCK_RT_TRANSLATE_MODEL", "gpt-realtime-translate").strip()
+            or "gpt-realtime-translate",
             realtime_model=os.environ.get("VOICE_LOCK_REALTIME_MODEL", "gpt-realtime"),
             background_model=os.environ.get("VOICE_LOCK_BG_MODEL", "gpt-audio-mini"),
             text_translate_model=os.environ.get("VOICE_LOCK_TEXT_MODEL", "gpt-4o-mini"),
