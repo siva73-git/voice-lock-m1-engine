@@ -7,7 +7,13 @@ from typing import Any
 
 PROTOCOL_VERSION = "1.0"
 VL1A_MAGIC = b"VL1A"
-VL1A_HEADER_STRUCT = struct.Struct("<4sIqIHH")  # 24 bytes little-endian
+# Exact 20-byte little-endian header matching VoiceLockCore (`PCMChunk.swift`) and `replay.mjs`:
+#   0..3:  ASCII magic "VL1A"
+#   4..11: int64  timestamp_ms (UTC epoch ms)
+#  12..15: uint32 sample_rate (16000)
+#  16..17: uint16 channels (1)
+#  18..19: uint16 sequence (wrapping uint16)
+VL1A_HEADER_STRUCT = struct.Struct("<4sqIHH")
 
 
 @dataclass(slots=True)
@@ -35,19 +41,22 @@ def make_envelope(event: str, session_id: str, payload: dict[str, Any], *, times
 
 
 def parse_vl1a_frame(data: bytes) -> VL1AFrame | None:
-    """Parse a 24-byte binary VL1A frame streamed from the Voice·Lock iPhone app."""
+    """Parse a 20-byte binary VL1A frame streamed from the Voice·Lock iPhone app or replay.mjs."""
     if len(data) < VL1A_HEADER_STRUCT.size:
         return None
-    magic, seq, ts_ms, sr, ch, chunk_ms = VL1A_HEADER_STRUCT.unpack_from(data, 0)
+    magic, ts_ms, sr, ch, seq = VL1A_HEADER_STRUCT.unpack_from(data, 0)
     if magic != VL1A_MAGIC:
         return None
+    pcm16 = data[VL1A_HEADER_STRUCT.size :]
+    denom = max(1, sr * max(1, ch) * 2)
+    chunk_ms = int(round((len(pcm16) / denom) * 1000))
     return VL1AFrame(
         seq=seq,
         timestamp_ms=ts_ms,
         sample_rate=sr,
         channels=ch,
         chunk_ms=chunk_ms,
-        pcm16=data[VL1A_HEADER_STRUCT.size :],
+        pcm16=pcm16,
     )
 
 
@@ -58,14 +67,12 @@ def build_vl1a_frame(
     timestamp_ms: int | None = None,
     sample_rate: int = 16_000,
     channels: int = 1,
-    chunk_ms: int = 250,
 ) -> bytes:
     header = VL1A_HEADER_STRUCT.pack(
         VL1A_MAGIC,
-        seq,
         timestamp_ms if timestamp_ms is not None else now_ms(),
         sample_rate,
         channels,
-        chunk_ms,
+        seq & 0xFFFF,
     )
     return header + pcm16

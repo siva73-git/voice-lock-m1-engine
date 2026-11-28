@@ -42,7 +42,8 @@ def _silence(dur_s: float = 0.7, sr: int = 16_000) -> bytes:
 
 def test_vl1a_binary_protocol_and_translation_parser() -> None:
     payload = b"\x01\x02" * 4000
-    raw = build_vl1a_frame(payload, seq=42, timestamp_ms=1732530600000, sample_rate=16_000, channels=1, chunk_ms=250)
+    raw = build_vl1a_frame(payload, seq=42, timestamp_ms=1732530600000, sample_rate=16_000, channels=1)
+    assert len(raw) == 20 + len(payload)
     parsed = parse_vl1a_frame(raw)
     assert parsed is not None
     assert parsed.seq == 42
