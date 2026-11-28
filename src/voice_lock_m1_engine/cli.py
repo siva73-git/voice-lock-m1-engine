@@ -66,7 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     if settings.translator_provider == "elevenlabs" and settings.elevenlabs_api_key:
         mode_label = f"ELEVENLABS ({settings.elevenlabs_stt_model} + {settings.text_translate_model})"
     elif settings.translator_provider == "openai" and settings.openai_api_key and not settings.offline_mock_translator:
-        mode_label = f"OPENAI GPT REALTIME ({settings.realtime_model})"
+        active_oa_model = settings.live_model if settings.live_model.lower().startswith("gpt-live") else settings.realtime_model
+        mode_label = f"OPENAI ({active_oa_model})"
     else:
         mode_label = "OFFLINE MOCK"
     tts_label = f"ON ({settings.elevenlabs_tts_model})" if (settings.elevenlabs_tts_enabled and settings.elevenlabs_api_key) else "OFF"

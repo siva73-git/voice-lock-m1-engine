@@ -270,9 +270,8 @@ class GPTLiveTranslator:
         self._voice = voice
         self._on_status_change = on_status_change
         self._status = "offline" if not api_key else "connecting"
-        self._standby_ws: websockets.ClientConnection | None = None
-        self._standby_lock = asyncio.Lock()
-        self._warmup_task: asyncio.Task[None] | None = None
+        self._standby_pool: asyncio.Queue[websockets.ClientConnection] = asyncio.Queue(maxsize=3)
+        self._warmup_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
     @property
@@ -319,29 +318,39 @@ class GPTLiveTranslator:
         await self._set_status("connected")
         return ws
 
-    async def _prewarm_standby(self) -> None:
+    def _schedule_prewarm(self, count: int = 1) -> None:
         if self._closed or not self._api_key:
             return
-        async with self._standby_lock:
-            if self._standby_ws is not None and self._standby_ws.close_code is None:
+        for _ in range(count):
+            if self._standby_pool.qsize() + len(self._warmup_tasks) >= 2:
+                break
+            task = asyncio.create_task(self._prewarm_one())
+            self._warmup_tasks.add(task)
+            task.add_done_callback(self._warmup_tasks.discard)
+
+    async def _prewarm_one(self) -> None:
+        if self._closed or not self._api_key:
+            return
+        try:
+            ws = await self._open_live_session()
+            if self._closed or self._standby_pool.full():
+                await ws.close()
                 return
-            try:
-                self._standby_ws = await self._open_live_session()
-            except Exception as exc:
-                logger.warning("GPT-Live standby prewarm failed (%s): %s", self.model_name, exc)
-                self._standby_ws = None
-                await self._set_status("degraded")
+            self._standby_pool.put_nowait(ws)
+        except Exception as exc:
+            logger.warning("GPT-Live standby prewarm failed (%s): %s", self.model_name, exc)
+            await self._set_status("degraded")
 
     async def _acquire_session(self) -> websockets.ClientConnection:
         ws: websockets.ClientConnection | None = None
-        async with self._standby_lock:
-            if self._standby_ws is not None and self._standby_ws.close_code is None:
-                ws = self._standby_ws
-                self._standby_ws = None
+        while not self._standby_pool.empty():
+            cand = self._standby_pool.get_nowait()
+            if cand.close_code is None:
+                ws = cand
+                break
         if ws is None:
             ws = await self._open_live_session()
-        if not self._closed:
-            self._warmup_task = asyncio.create_task(self._prewarm_standby())
+        self._schedule_prewarm(1)
         return ws
 
     async def start(self) -> None:
@@ -349,29 +358,27 @@ class GPTLiveTranslator:
             await self._set_status("offline")
             return
         self._closed = False
-        await self._prewarm_standby()
+        await self._prewarm_one()
+        self._schedule_prewarm(1)
         logger.info("OpenAI GPT-Live translator ready (model=%s, voice=%s)", self.model_name, self._voice)
 
     async def close(self) -> None:
         self._closed = True
-        if self._warmup_task is not None:
-            self._warmup_task.cancel()
+        for task in list(self._warmup_tasks):
+            task.cancel()
+        if self._warmup_tasks:
+            await asyncio.gather(*self._warmup_tasks, return_exceptions=True)
+        self._warmup_tasks.clear()
+        while not self._standby_pool.empty():
+            ws = self._standby_pool.get_nowait()
             try:
-                await self._warmup_task
-            except BaseException:
+                await ws.send(json.dumps({"type": "session.close"}))
+            except Exception:
                 pass
-            self._warmup_task = None
-        async with self._standby_lock:
-            if self._standby_ws is not None:
-                try:
-                    await self._standby_ws.send(json.dumps({"type": "session.close"}))
-                except Exception:
-                    pass
-                try:
-                    await self._standby_ws.close()
-                except Exception:
-                    pass
-                self._standby_ws = None
+            try:
+                await ws.close()
+            except Exception:
+                pass
         self._status = "offline"
 
     async def _translate_utterance(
@@ -402,13 +409,15 @@ class GPTLiveTranslator:
 
             async def _sender() -> None:
                 nonlocal send_done_at
-                # GPT-Live accepts bursts up to 5s, then max 1.2x real-time.
-                # Burst up to 4.4s immediately, pace any remainder at ~1.1x real-time.
+                # GPT-Live accepts bursts up to 5.0s, then max 1.2x real-time.
+                # Append 0.8s trailing silence directly to the burst whenever total <= 4.6s
+                # so short utterances trigger immediate translation with ZERO artificial sleep!
                 chunk = 9600  # 200 ms @ 24 kHz PCM16
-                burst_limit = 24_000 * 2 * 4  # 4.0s burst
+                burst_limit = int(24_000 * 2 * 4.6)
+                stream_pcm = pcm24 + (b"\x00" * int(24_000 * 2 * 0.8))
                 sent = 0
-                for off in range(0, len(pcm24), chunk):
-                    piece = pcm24[off : off + chunk]
+                for off in range(0, len(stream_pcm), chunk):
+                    piece = stream_pcm[off : off + chunk]
                     await ws.send(
                         json.dumps(
                             {
@@ -419,17 +428,12 @@ class GPTLiveTranslator:
                     )
                     sent += len(piece)
                     if sent >= burst_limit:
-                        await asyncio.sleep(0.18)
-                # Trailing silence (1.4s paced) signals clean turn boundary
-                silence_b64 = base64.b64encode(b"\x00" * chunk).decode("ascii")
-                for _ in range(7):
-                    await asyncio.sleep(0.175)
-                    await ws.send(json.dumps({"type": "session.input_audio.append", "audio": silence_b64}))
+                        await asyncio.sleep(0.175)
                 send_done_at = time.monotonic()
 
             send_task = asyncio.create_task(_sender())
             closed_sent = False
-            max_wait_s = max(9.0, (len(pcm24) / (24_000 * 2)) + 6.5)
+            max_wait_s = max(7.5, (len(pcm24) / (24_000 * 2)) + 5.0)
 
             while True:
                 now = time.monotonic()
@@ -437,8 +441,8 @@ class GPTLiveTranslator:
                 if send_done_at is not None and not closed_sent:
                     quiet_since_output = (now - last_activity_at) if last_activity_at is not None else 0.0
                     since_send_done = now - send_done_at
-                    if (last_activity_at is not None and quiet_since_output >= 1.15) or (
-                        last_activity_at is None and since_send_done >= 2.8
+                    if (last_activity_at is not None and quiet_since_output >= 0.55) or (
+                        last_activity_at is None and since_send_done >= 2.2
                     ):
                         closed_sent = True
                         await ws.send(json.dumps({"type": "session.close"}))

@@ -147,8 +147,11 @@ class VoiceLockEngine:
         if self.tts_client.available:
             await self.tts_client.start()
         self._workers = [
-            asyncio.create_task(self._priority_worker(), name="priority-translator"),
-            asyncio.create_task(self._background_worker(), name="background-translator"),
+            asyncio.create_task(self._priority_worker(), name="priority-translator-1"),
+            asyncio.create_task(self._priority_worker(), name="priority-translator-2"),
+            asyncio.create_task(self._priority_worker(), name="priority-translator-3"),
+            asyncio.create_task(self._background_worker(), name="background-translator-1"),
+            asyncio.create_task(self._background_worker(), name="background-translator-2"),
         ]
         logger.info(
             "VoiceLockEngine started (session=%s, denoiser=%s, vad=%s, osd=%s, embedder=%s, translator=%s[%s], tts=%s)",
@@ -504,6 +507,28 @@ class VoiceLockEngine:
                     env = make_envelope("translation_update", self.session_id, payload)
                     self._recent_translations.append(env)
                     await self.broadcast(env)
+
+                    # During cold_start_discovery (no speaker locked yet), also mirror to
+                    # background_update so dashboards that only expand priority cards on lock
+                    # still show live transcriptions immediately before locking.
+                    if lane != "priority":
+                        bg_env = make_envelope(
+                            "background_update",
+                            self.session_id,
+                            {
+                                "utterance_id": job.utterance_id,
+                                "speaker_id": job.speaker_id,
+                                "lane": "background",
+                                "buffer_delay_s": round(res.latency_ms / 1000.0, 1),
+                                "source_lang": res.source_lang,
+                                "english_text": res.english_text,
+                                "is_final": True,
+                                "translator_provider": res.provider,
+                                "translator_model": payload["translator_model"],
+                            },
+                        )
+                        self._recent_backgrounds.append(bg_env)
+                        await self.broadcast(bg_env)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
