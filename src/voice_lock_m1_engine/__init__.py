@@ -5,6 +5,7 @@ from .server import create_app
 from .translator import (
     ElevenLabsTTSClient,
     ElevenLabsTranslator,
+    GPTLiveTranslator,
     MockTranslator,
     OpenAIRealtimeTranslator,
     TranslationResult,
@@ -15,6 +16,7 @@ __all__ = [
     "ElevenLabsTTSClient",
     "ElevenLabsTranslator",
     "EngineSettings",
+    "GPTLiveTranslator",
     "MockTranslator",
     "OpenAIRealtimeTranslator",
     "TranslationResult",

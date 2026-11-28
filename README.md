@@ -6,8 +6,8 @@ Replaces `mock-m1-engine` on `0.0.0.0:8765`, wiring live `VL1A` audio from the i
 1. [`realtime-audio-frontend`](https://github.com/siva73-git/realtime-audio-frontend) (GTCRN denoising + Silero VAD foreground gate + Pyannote 3.0 neural overlap/turn splitting)
 2. [`voiceprint-registry`](https://github.com/siva73-git/voiceprint-registry) (3D-Speaker CAM++ `zh-en` embeddings + online clustering + snippet curation + persistent Voicebook)
 3. **Switchable Translation Backends** (`--translator openai|elevenlabs|mock` or live via `POST /api/translator` / WS `set_translator`):
-   - **OpenAI (`openai`)**: `gpt-realtime` for low-latency streaming English translations (`translation_update`) on locked priority speakers + `gpt-audio-mini` for delayed background speakers (`background_update`).
-   - **ElevenLabs (`elevenlabs`)**: ElevenLabs Scribe v2 (`scribe_v2` via `/v1/speech-to-text`) + clean English JSON translation (`gpt-4o-mini`, 0 ms passthrough on English) + optional ElevenLabs Flash v2.5 (`eleven_flash_v2_5`) spoken English TTS served at `GET /api/tts/<utterance_id>.mp3` (also works alongside OpenAI via `--elevenlabs-tts`).
+   - **OpenAI (`openai`, default)**: **GPT-Live-1.1** (`gpt-live-1.1` via `wss://api.openai.com/v1/live/sessions`, voice `marin`) for native full-duplex Cantonese/Mandarin/English speech-to-speech translation + spoken English audio (`GET /api/tts/<utterance_id>.wav`) in a single round-trip — zero separate STT/TTS hops and zero `gpt-4o-mini` / `gpt-audio-mini`.
+   - **ElevenLabs (`elevenlabs`)**: ElevenLabs Scribe v2 (`scribe_v2` via `/v1/speech-to-text`) + clean English JSON translation (`gpt-4o-mini`, 0 ms passthrough on English) + ElevenLabs Flash v2.5 (`eleven_flash_v2_5`) spoken English TTS served at `GET /api/tts/<utterance_id>.mp3`.
 
 ## Setup
 

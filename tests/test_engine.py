@@ -229,13 +229,20 @@ def test_translator_switching_and_tts_endpoint(tmp_path: Path) -> None:
                 return b"ID3fake-mp3-bytes-" + text.encode("utf-8")
 
         engine._tts_client = _StubTTS()
-        engine._tts_audio["utt_demo"] = b"ID3fake-mp3-payload"
+        engine._tts_audio["utt_demo"] = (b"ID3fake-mp3-payload", "audio/mpeg")
+        engine._tts_audio["utt_live"] = (b"RIFFfake-wav-payload", "audio/wav")
 
-        # GET /api/tts/utt_demo.mp3 returns HTTP 200 audio/mpeg
+        # GET /api/tts/utt_demo.mp3 returns HTTP 200 audio/mpeg (ElevenLabs Flash v2.5)
         resp = client.get("/api/tts/utt_demo.mp3")
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("audio/mpeg")
         assert resp.content == b"ID3fake-mp3-payload"
+
+        # GET /api/tts/utt_live.wav returns HTTP 200 audio/wav (OpenAI GPT-Live-1.1 native speech)
+        resp_wav = client.get("/api/tts/utt_live.wav")
+        assert resp_wav.status_code == 200
+        assert resp_wav.headers["content-type"].startswith("audio/wav")
+        assert resp_wav.content == b"RIFFfake-wav-payload"
 
         # 404 on unknown utterance
         assert client.get("/api/tts/nonexistent.mp3").status_code == 404

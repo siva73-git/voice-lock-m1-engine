@@ -90,16 +90,21 @@ def create_app(
 
     @app.get("/api/tts/{utterance_filename}")
     async def get_tts(utterance_filename: str) -> Response:
-        utterance_id = utterance_filename[:-4] if utterance_filename.endswith(".mp3") else utterance_filename
-        audio = engine.get_tts_audio(utterance_id)
-        if audio is None:
+        if utterance_filename.endswith(".mp3") or utterance_filename.endswith(".wav"):
+            utterance_id = utterance_filename[:-4]
+        else:
+            utterance_id = utterance_filename
+        item = engine.get_tts_audio(utterance_id)
+        if item is None:
             raise HTTPException(status_code=404, detail=f"TTS clip not found: {utterance_id}")
+        audio, media_type = item
+        ext = "wav" if media_type == "audio/wav" else "mp3"
         return Response(
             content=audio,
-            media_type="audio/mpeg",
+            media_type=media_type,
             headers={
                 "Cache-Control": "no-store",
-                "Content-Disposition": f'inline; filename="{utterance_id}.mp3"',
+                "Content-Disposition": f'inline; filename="{utterance_id}.{ext}"',
             },
         )
 

@@ -55,7 +55,9 @@ class TranslationResult:
     latency_ms: int
     source_text: str | None = None
     tts_audio_bytes: bytes | None = None
+    tts_media_type: str = "audio/mpeg"
     provider: str = "openai"
+    model: str = ""
 
 
 def parse_tagged_translation(raw_text: str) -> tuple[str, str]:
@@ -116,14 +118,14 @@ def map_elevenlabs_lang(lang_code: str, text: str) -> str:
         return "mixed"
     if code in ("yue", "zh-hk", "cantonese"):
         return "yue"
-    if code in ("zho", "zh", "cmn", "mandarin"):
-        # Detect common Cantonese-specific characters (嘅, 唔, 係, 佢, 啲, 咗, 喺, 嚟)
-        if any(ch in text for ch in "嘅唔係佢啲咗喺嚟冇咁嗰"):
+    if has_cjk:
+        # Detect unmistakable Cantonese characters (嘅, 唔, 係, 佢, 啲, 咗, 喺, 嚟, 冇, 咁, 嗰, 嘢, 畀)
+        if any(ch in text for ch in "嘅唔係佢啲咗喺嚟冇咁嗰嘢畀"):
             return "yue"
         return "zh"
     if code in ("eng", "en"):
         return "en"
-    return "zh" if has_cjk else "en"
+    return "en"
 
 
 class ElevenLabsTTSClient:
@@ -209,6 +211,364 @@ class TranslatorBackend(Protocol):
     ) -> TranslationResult: ...
 
 
+LIVE_TRANSLATION_INSTRUCTIONS = (
+    "You are a simultaneous interpreter translating Cantonese (yue), Mandarin (zh), and mixed Chinese-English speech "
+    "into natural spoken English. Immediately speak ONLY the natural English translation of what the speaker said. "
+    "If the speaker is already speaking English, repeat their cleaned English words naturally. "
+    "If there is only silence or unintelligible noise, stay silent. "
+    "Never respond conversationally, never answer questions, never speak or output Chinese characters, never add commentary."
+)
+
+
+def _trim_voiced_pcm24(pcm_chunks: list[bytes], rms_threshold: float = 0.005) -> bytes:
+    """Trim leading and trailing silence from 24 kHz PCM16 output audio deltas."""
+    if not pcm_chunks:
+        return b""
+    first_voiced: int | None = None
+    last_voiced: int | None = None
+    for idx, chunk in enumerate(pcm_chunks):
+        usable = len(chunk) - (len(chunk) % 2)
+        if usable < 2:
+            continue
+        samples = np.frombuffer(chunk[:usable], dtype="<i2").astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        if rms >= rms_threshold:
+            if first_voiced is None:
+                first_voiced = idx
+            last_voiced = idx
+    if first_voiced is None or last_voiced is None:
+        return b""
+    start = max(0, first_voiced - 1)
+    end = min(len(pcm_chunks), last_voiced + 2)
+    return b"".join(pcm_chunks[start:end])
+
+
+class GPTLiveTranslator:
+    """
+    OpenAI GPT-Live-1.1 (`wss://api.openai.com/v1/live/sessions`) simultaneous speech-to-speech translator.
+
+    Features:
+      - Pre-warms standby Live sessions in the background (zero connection handshake latency on utterances).
+      - Native full-duplex Cantonese / Mandarin / English speech-to-English translation AND spoken English
+        audio (`marin` voice, 24 kHz WAV) in a single round-trip — zero separate STT or TTS API hops.
+      - Streams live `session.output_transcript.delta` captions + captures `session.input_transcript.delta`
+        (`source_text`) and native spoken English audio (`tts_audio_bytes`, `audio/wav`).
+    """
+
+    provider_name = "openai"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gpt-live-1.1",
+        voice: str = "marin",
+        on_status_change: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self._api_key = api_key
+        self.model_name = model
+        self._voice = voice
+        self._on_status_change = on_status_change
+        self._status = "offline" if not api_key else "connecting"
+        self._standby_ws: websockets.ClientConnection | None = None
+        self._standby_lock = asyncio.Lock()
+        self._warmup_task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    @property
+    def status(self) -> str:
+        return self._status
+
+    async def _set_status(self, new_status: str) -> None:
+        if new_status != self._status:
+            self._status = new_status
+            if self._on_status_change is not None:
+                try:
+                    await self._on_status_change(new_status)
+                except Exception:
+                    pass
+
+    async def _open_live_session(self) -> websockets.ClientConnection:
+        ws = await websockets.connect(
+            "wss://api.openai.com/v1/live/sessions",
+            additional_headers={"Authorization": f"Bearer {self._api_key}"},
+            max_size=16 * 1024 * 1024,
+            ping_interval=20,
+            ping_timeout=20,
+        )
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "session.start",
+                    "event_id": f"evt_start_{int(time.time() * 1000)}",
+                    "session": {
+                        "model": self.model_name,
+                        "instructions": LIVE_TRANSLATION_INSTRUCTIONS,
+                        "audio": {
+                            "format": {"type": "audio/pcm", "rate": 24000},
+                            "output": {"voice": self._voice},
+                        },
+                    },
+                }
+            )
+        )
+        started = json.loads(await asyncio.wait_for(ws.recv(), timeout=12.0))
+        if started.get("type") != "session.started":
+            await ws.close()
+            raise RuntimeError(f"Unexpected GPT-Live start response: {started}")
+        await self._set_status("connected")
+        return ws
+
+    async def _prewarm_standby(self) -> None:
+        if self._closed or not self._api_key:
+            return
+        async with self._standby_lock:
+            if self._standby_ws is not None and self._standby_ws.close_code is None:
+                return
+            try:
+                self._standby_ws = await self._open_live_session()
+            except Exception as exc:
+                logger.warning("GPT-Live standby prewarm failed (%s): %s", self.model_name, exc)
+                self._standby_ws = None
+                await self._set_status("degraded")
+
+    async def _acquire_session(self) -> websockets.ClientConnection:
+        ws: websockets.ClientConnection | None = None
+        async with self._standby_lock:
+            if self._standby_ws is not None and self._standby_ws.close_code is None:
+                ws = self._standby_ws
+                self._standby_ws = None
+        if ws is None:
+            ws = await self._open_live_session()
+        if not self._closed:
+            self._warmup_task = asyncio.create_task(self._prewarm_standby())
+        return ws
+
+    async def start(self) -> None:
+        if not self._api_key:
+            await self._set_status("offline")
+            return
+        self._closed = False
+        await self._prewarm_standby()
+        logger.info("OpenAI GPT-Live translator ready (model=%s, voice=%s)", self.model_name, self._voice)
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._warmup_task is not None:
+            self._warmup_task.cancel()
+            try:
+                await self._warmup_task
+            except BaseException:
+                pass
+            self._warmup_task = None
+        async with self._standby_lock:
+            if self._standby_ws is not None:
+                try:
+                    await self._standby_ws.send(json.dumps({"type": "session.close"}))
+                except Exception:
+                    pass
+                try:
+                    await self._standby_ws.close()
+                except Exception:
+                    pass
+                self._standby_ws = None
+        self._status = "offline"
+
+    async def _translate_utterance(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16_000,
+        on_delta: DeltaCallback | None = None,
+        capture_audio: bool = True,
+    ) -> TranslationResult:
+        if not self._api_key:
+            return TranslationResult(source_lang="none", english_text="", latency_ms=0, provider="openai", model=self.model_name)
+
+        pcm24 = pcm16_16k_to_24k_normalized(pcm16, sample_rate=sample_rate)
+        if not pcm24:
+            return TranslationResult(source_lang="none", english_text="", latency_ms=0, provider="openai", model=self.model_name)
+
+        t0 = time.perf_counter()
+        ws: websockets.ClientConnection | None = None
+        try:
+            ws = await self._acquire_session()
+
+            in_tx: list[str] = []
+            out_tx: list[str] = []
+            audio_chunks: list[bytes] = []
+            last_activity_at: float | None = None
+            send_done_at: float | None = None
+
+            async def _sender() -> None:
+                nonlocal send_done_at
+                # GPT-Live accepts bursts up to 5s, then max 1.2x real-time.
+                # Burst up to 4.4s immediately, pace any remainder at ~1.1x real-time.
+                chunk = 9600  # 200 ms @ 24 kHz PCM16
+                burst_limit = 24_000 * 2 * 4  # 4.0s burst
+                sent = 0
+                for off in range(0, len(pcm24), chunk):
+                    piece = pcm24[off : off + chunk]
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "session.input_audio.append",
+                                "audio": base64.b64encode(piece).decode("ascii"),
+                            }
+                        )
+                    )
+                    sent += len(piece)
+                    if sent >= burst_limit:
+                        await asyncio.sleep(0.18)
+                # Trailing silence (1.4s paced) signals clean turn boundary
+                silence_b64 = base64.b64encode(b"\x00" * chunk).decode("ascii")
+                for _ in range(7):
+                    await asyncio.sleep(0.175)
+                    await ws.send(json.dumps({"type": "session.input_audio.append", "audio": silence_b64}))
+                send_done_at = time.monotonic()
+
+            send_task = asyncio.create_task(_sender())
+            closed_sent = False
+            max_wait_s = max(9.0, (len(pcm24) / (24_000 * 2)) + 6.5)
+
+            while True:
+                now = time.monotonic()
+                elapsed = time.perf_counter() - t0
+                if send_done_at is not None and not closed_sent:
+                    quiet_since_output = (now - last_activity_at) if last_activity_at is not None else 0.0
+                    since_send_done = now - send_done_at
+                    if (last_activity_at is not None and quiet_since_output >= 1.15) or (
+                        last_activity_at is None and since_send_done >= 2.8
+                    ):
+                        closed_sent = True
+                        await ws.send(json.dumps({"type": "session.close"}))
+                if elapsed > max_wait_s:
+                    if not closed_sent:
+                        closed_sent = True
+                        try:
+                            await ws.send(json.dumps({"type": "session.close"}))
+                        except Exception:
+                            pass
+                    break
+
+                try:
+                    raw_msg = await asyncio.wait_for(ws.recv(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    continue
+                except websockets.ConnectionClosed:
+                    break
+
+                msg = json.loads(raw_msg)
+                et = msg.get("type", "")
+                if et == "error":
+                    logger.warning("GPT-Live error (%s): %s", self.model_name, msg.get("error"))
+                    if (msg.get("error") or {}).get("code") != "input_audio_rate_limit_exceeded":
+                        break
+                elif et == "session.input_transcript.delta":
+                    delta = msg.get("delta") or ""
+                    if delta:
+                        in_tx.append(delta)
+                elif et == "session.output_transcript.delta":
+                    delta = msg.get("delta") or ""
+                    if delta:
+                        out_tx.append(delta)
+                        last_activity_at = time.monotonic()
+                        if on_delta is not None:
+                            src_so_far = "".join(in_tx).strip()
+                            lang_guess = map_elevenlabs_lang("", src_so_far) if src_so_far else "en"
+                            await on_delta("".join(out_tx).strip(), lang_guess)
+                elif et == "session.output_audio.delta":
+                    b64_audio = msg.get("delta") or ""
+                    if b64_audio:
+                        raw_pcm = base64.b64decode(b64_audio)
+                        if capture_audio:
+                            audio_chunks.append(raw_pcm)
+                        if len(raw_pcm) >= 2:
+                            s = np.frombuffer(raw_pcm[: len(raw_pcm) - (len(raw_pcm) % 2)], dtype="<i2").astype(np.float32) / 32768.0
+                            if float(np.sqrt(np.mean(s * s))) >= 0.005:
+                                last_activity_at = time.monotonic()
+                elif et == "session.closed":
+                    break
+
+            if not send_task.done():
+                send_task.cancel()
+                try:
+                    await send_task
+                except BaseException:
+                    pass
+
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            source_text = "".join(in_tx).strip()
+            english_text = "".join(out_tx).strip()
+            if not english_text:
+                return TranslationResult(
+                    source_lang="none",
+                    english_text="",
+                    source_text=source_text or None,
+                    latency_ms=latency_ms,
+                    provider="openai",
+                    model=self.model_name,
+                )
+
+            source_lang = map_elevenlabs_lang("", source_text) if source_text else "en"
+            tts_wav: bytes | None = None
+            if capture_audio and audio_chunks:
+                voiced_pcm = _trim_voiced_pcm24(audio_chunks)
+                if voiced_pcm:
+                    tts_wav = pcm16_to_wav_bytes(voiced_pcm, sample_rate=24_000)
+
+            await self._set_status("connected")
+            return TranslationResult(
+                source_lang=source_lang,
+                english_text=english_text,
+                source_text=source_text or None,
+                tts_audio_bytes=tts_wav,
+                tts_media_type="audio/wav",
+                latency_ms=latency_ms,
+                provider="openai",
+                model=self.model_name,
+            )
+        except Exception as exc:
+            logger.warning("GPT-Live translation failed (%s): %s", self.model_name, exc)
+            await self._set_status("degraded")
+            return TranslationResult(
+                source_lang="none",
+                english_text="",
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                provider="openai",
+                model=self.model_name,
+            )
+        finally:
+            if ws is not None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
+    async def translate_priority(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16_000,
+        speaker_hint: str = "",
+        on_delta: DeltaCallback | None = None,
+    ) -> TranslationResult:
+        return await self._translate_utterance(
+            pcm16, sample_rate=sample_rate, on_delta=on_delta, capture_audio=True
+        )
+
+    async def translate_background(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16_000,
+        speaker_hint: str = "",
+    ) -> TranslationResult:
+        return await self._translate_utterance(
+            pcm16, sample_rate=sample_rate, on_delta=None, capture_audio=False
+        )
+
+
 class OpenAIRealtimeTranslator:
     """
     Dual-lane OpenAI speech translator:
@@ -228,6 +588,7 @@ class OpenAIRealtimeTranslator:
     ) -> None:
         self._api_key = api_key
         self._realtime_model = realtime_model
+        self.model_name = realtime_model
         self._background_model = background_model
         self._on_status_change = on_status_change
         self._ws: websockets.ClientConnection | None = None
@@ -490,6 +851,7 @@ class ElevenLabsTranslator:
         self._el_key = elevenlabs_api_key
         self._oa_key = openai_api_key
         self._stt_model = stt_model
+        self.model_name = stt_model
         self._text_model = text_translate_model
         self._on_status_change = on_status_change
         self._el_http: httpx.AsyncClient | None = None
@@ -625,6 +987,7 @@ class ElevenLabsTranslator:
                 source_text=source_text,
                 latency_ms=int(round((time.perf_counter() - t0) * 1000)),
                 provider="elevenlabs",
+                model=self._stt_model,
             )
         except Exception as exc:
             logger.warning("ElevenLabs translation pipeline error: %s", exc)
@@ -660,6 +1023,7 @@ class MockTranslator:
     """Fast deterministic translator for unit tests and offline demos."""
 
     provider_name = "mock"
+    model_name = "mock"
 
     def __init__(self) -> None:
         self._counter = 0

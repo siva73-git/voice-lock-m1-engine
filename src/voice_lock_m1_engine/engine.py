@@ -17,6 +17,7 @@ from .protocol import VL1AFrame, make_envelope, now_ms
 from .translator import (
     ElevenLabsTTSClient,
     ElevenLabsTranslator,
+    GPTLiveTranslator,
     MockTranslator,
     OpenAIRealtimeTranslator,
     TranslatorBackend,
@@ -91,7 +92,7 @@ class VoiceLockEngine:
         self._clients: dict[int, ConnectedClient] = {}
         self._locked_speaker_ids: list[str] = []
         self._snippets: dict[str, SnippetClip] = {}
-        self._tts_audio: OrderedDict[str, bytes] = OrderedDict()
+        self._tts_audio: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
         self._recent_translations: deque[dict[str, Any]] = deque(maxlen=40)
         self._recent_backgrounds: deque[dict[str, Any]] = deque(maxlen=30)
 
@@ -118,6 +119,13 @@ class VoiceLockEngine:
                 )
             logger.warning("ELEVENLABS_API_KEY not set; falling back to OpenAI/Mock translator")
         if self.settings.openai_api_key:
+            if self.settings.live_model.lower().startswith("gpt-live"):
+                return GPTLiveTranslator(
+                    api_key=self.settings.openai_api_key,
+                    model=self.settings.live_model,
+                    voice=self.settings.live_voice,
+                    on_status_change=self._on_translator_status,
+                )
             return OpenAIRealtimeTranslator(
                 api_key=self.settings.openai_api_key,
                 realtime_model=self.settings.realtime_model,
@@ -191,14 +199,15 @@ class VoiceLockEngine:
     def get_snippet(self, snippet_id: str) -> SnippetClip | None:
         return self._snippets.get(snippet_id)
 
-    def get_tts_audio(self, utterance_id: str) -> bytes | None:
+    def get_tts_audio(self, utterance_id: str) -> tuple[bytes, str] | None:
         return self._tts_audio.get(utterance_id)
 
-    def _cache_tts_audio(self, utterance_id: str, audio_bytes: bytes) -> str:
-        self._tts_audio[utterance_id] = audio_bytes
+    def _cache_tts_audio(self, utterance_id: str, audio_bytes: bytes, media_type: str = "audio/mpeg") -> str:
+        self._tts_audio[utterance_id] = (audio_bytes, media_type)
         while len(self._tts_audio) > 60:
             self._tts_audio.popitem(last=False)
-        return f"/api/tts/{utterance_id}.mp3"
+        ext = "wav" if media_type == "audio/wav" else "mp3"
+        return f"/api/tts/{utterance_id}.{ext}"
 
     def state_summary(self) -> dict[str, Any]:
         return {
@@ -211,6 +220,7 @@ class VoiceLockEngine:
             "m1_engine_status": "healthy",
             "gpt_live_status": self.translator.status,
             "translator_provider": self.translator.provider_name,
+            "translator_model": getattr(self.translator, "model_name", self.translator.provider_name),
             "elevenlabs_tts_enabled": self.tts_enabled,
             "available_providers": [
                 p
@@ -445,12 +455,20 @@ class VoiceLockEngine:
                 if res.english_text and res.source_lang != "none":
                     self._update_speaker_lang(job.speaker_id, res.source_lang)
 
-                    # Optional ElevenLabs Flash v2.5 spoken English synthesis (v1.5 audio output)
+                    # Spoken English audio:
+                    # 1. Native speech-to-speech audio from GPT-Live-1.1 (audio/wav, zero extra hop), OR
+                    # 2. ElevenLabs Flash v2.5 synthesis (audio/mpeg) when elevenlabs_tts_enabled=True
                     tts_url: str | None = None
-                    if self.tts_enabled:
-                        audio_bytes = res.tts_audio_bytes or await self.tts_client.synthesize(res.english_text)
+                    if self.tts_enabled and res.provider == "elevenlabs":
+                        audio_bytes = await self.tts_client.synthesize(res.english_text)
                         if audio_bytes:
-                            tts_url = self._cache_tts_audio(job.utterance_id, audio_bytes)
+                            tts_url = self._cache_tts_audio(job.utterance_id, audio_bytes, "audio/mpeg")
+                    elif res.tts_audio_bytes:
+                        tts_url = self._cache_tts_audio(job.utterance_id, res.tts_audio_bytes, res.tts_media_type)
+                    elif self.tts_enabled:
+                        audio_bytes = await self.tts_client.synthesize(res.english_text)
+                        if audio_bytes:
+                            tts_url = self._cache_tts_audio(job.utterance_id, audio_bytes, "audio/mpeg")
 
                     payload: dict[str, Any] = {
                         "utterance_id": job.utterance_id,
@@ -461,6 +479,7 @@ class VoiceLockEngine:
                         "is_final": True,
                         "latency_ms": res.latency_ms,
                         "translator_provider": res.provider,
+                        "translator_model": res.model or getattr(self.translator, "model_name", res.provider),
                     }
                     if res.source_text:
                         payload["source_text"] = res.source_text
@@ -501,6 +520,7 @@ class VoiceLockEngine:
                         "english_text": res.english_text,
                         "is_final": True,
                         "translator_provider": res.provider,
+                        "translator_model": res.model or getattr(self.translator, "model_name", res.provider),
                     }
                     if res.source_text:
                         payload["source_text"] = res.source_text
@@ -605,6 +625,7 @@ class VoiceLockEngine:
                 "m1_engine_status": "healthy",
                 "gpt_live_status": self.translator.status,
                 "translator_provider": self.translator.provider_name,
+                "translator_model": getattr(self.translator, "model_name", self.translator.provider_name),
                 "elevenlabs_tts_enabled": self.tts_enabled,
             },
         )

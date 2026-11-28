@@ -17,8 +17,10 @@ class EngineSettings:
     data_dir: Path = Path("./data")
     translator_provider: TranslatorProvider = "openai"
 
-    # OpenAI Realtime + Background Audio + Fast Text Translation
+    # OpenAI GPT-Live-1.1 (primary speech-to-speech translator + native voice) + fallbacks
     openai_api_key: str = ""
+    live_model: str = "gpt-live-1.1"
+    live_voice: str = "marin"
     realtime_model: str = "gpt-realtime"
     background_model: str = "gpt-audio-mini"
     text_translate_model: str = "gpt-4o-mini"
@@ -62,6 +64,8 @@ class EngineSettings:
             data_dir=Path(os.environ.get("VOICE_LOCK_DATA_DIR", "./data")),
             translator_provider=provider,
             openai_api_key=os.environ.get("OPENAI_API_KEY", "").strip(),
+            live_model=os.environ.get("VOICE_LOCK_LIVE_MODEL", "gpt-live-1.1").strip() or "gpt-live-1.1",
+            live_voice=os.environ.get("VOICE_LOCK_LIVE_VOICE", "marin").strip() or "marin",
             realtime_model=os.environ.get("VOICE_LOCK_REALTIME_MODEL", "gpt-realtime"),
             background_model=os.environ.get("VOICE_LOCK_BG_MODEL", "gpt-audio-mini"),
             text_translate_model=os.environ.get("VOICE_LOCK_TEXT_MODEL", "gpt-4o-mini"),
