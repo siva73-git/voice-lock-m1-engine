@@ -31,7 +31,21 @@ TRANSLATION_INSTRUCTIONS = (
     "Never answer questions, never explain, never add quotes or extra commentary."
 )
 
+TEXT_TRANSLATION_SYSTEM_PROMPT = (
+    "You translate short Cantonese (yue), Mandarin (zh), and English (en) code-switching ASR transcripts "
+    "into natural, idiomatic English. "
+    "Respond ONLY with a valid JSON object: {\"lang\": \"yue|zh|en|mixed\", \"english\": \"...\"}. "
+    "Rules:\n"
+    "- The \"english\" value MUST be 100% natural English text with NO Chinese characters, NO angle brackets, NO quotes, and NO explanations.\n"
+    "- Never repeat or echo the Chinese source text.\n"
+    "- Even if the ASR transcript is fragmentary or slightly noisy, produce the closest natural English translation.\n"
+    "- Use lang=\"yue\" for Cantonese, \"zh\" for Mandarin, \"en\" for English, or \"mixed\" for Chinese+English code-switching.\n"
+    "- Example input: \"長大了，一定要好好地做一個科學家\" -> {\"lang\": \"zh\", \"english\": \"When I grow up, I definitely want to become a great scientist.\"}"
+)
+
 _LANG_PREFIX_RE = re.compile(r"^\s*\[?(yue|zh|en|mixed|none)\]?\s*[:\-]?\s*(.*)$", re.IGNORECASE | re.DOTALL)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_LATIN_RE = re.compile(r"[A-Za-z]{2,}")
 
 
 @dataclass(slots=True)
@@ -39,6 +53,9 @@ class TranslationResult:
     source_lang: str
     english_text: str
     latency_ms: int
+    source_text: str | None = None
+    tts_audio_bytes: bytes | None = None
+    provider: str = "openai"
 
 
 def parse_tagged_translation(raw_text: str) -> tuple[str, str]:
@@ -50,26 +67,35 @@ def parse_tagged_translation(raw_text: str) -> tuple[str, str]:
     if m:
         lang = m.group(1).lower()
         body = m.group(2).strip()
+        if len(body) >= 2 and body.startswith("<") and body.endswith(">"):
+            body = body[1:-1].strip()
         if lang == "none":
             return "none", ""
         return lang, body
+    if len(cleaned) >= 2 and cleaned.startswith("<") and cleaned.endswith(">"):
+        cleaned = cleaned[1:-1].strip()
     return "en", cleaned
 
 
-def pcm16_16k_to_24k_normalized(pcm16: bytes, sample_rate: int = 16_000) -> bytes:
-    """
-    Convert 16 kHz mono PCM16 to 24 kHz mono PCM16 (OpenAI Realtime native rate)
-    with gentle RMS normalization so quiet iPhone `.measurement` speech (-35 dBFS)
-    is clear and intelligible to GPT Realtime.
-    """
+def normalize_pcm16(pcm16: bytes, target_rms: float = 0.12) -> bytes:
+    """Boost quiet iPhone `.measurement` PCM16 (-35 dBFS) gently without clipping."""
     usable = len(pcm16) - (len(pcm16) % 2)
     if usable == 0:
         return b""
     x = np.frombuffer(pcm16[:usable], dtype="<i2").astype(np.float32) / 32768.0
     rms = float(np.sqrt(np.mean(x * x) + 1e-10))
     if rms > 1e-4:
-        gain = min(14.0, 0.12 / rms)
+        gain = min(14.0, target_rms / rms)
         x = np.clip(x * gain, -0.95, 0.95)
+    return np.clip(np.round(x * 32767.0), -32768, 32767).astype("<i2").tobytes()
+
+
+def pcm16_16k_to_24k_normalized(pcm16: bytes, sample_rate: int = 16_000) -> bytes:
+    """Convert 16 kHz mono PCM16 to 24 kHz mono PCM16 (OpenAI Realtime native rate)."""
+    norm = normalize_pcm16(pcm16)
+    if not norm:
+        return b""
+    x = np.frombuffer(norm, dtype="<i2").astype(np.float32) / 32768.0
     if sample_rate == 16_000:
         x24 = resample_poly(x, 3, 2)
     elif sample_rate == 24_000:
@@ -82,7 +108,82 @@ def pcm16_16k_to_24k_normalized(pcm16: bytes, sample_rate: int = 16_000) -> byte
     return np.clip(np.round(x24 * 32767.0), -32768, 32767).astype("<i2").tobytes()
 
 
+def map_elevenlabs_lang(lang_code: str, text: str) -> str:
+    code = (lang_code or "").lower().strip()
+    has_cjk = bool(_CJK_RE.search(text))
+    has_latin = bool(_LATIN_RE.search(text))
+    if has_cjk and has_latin:
+        return "mixed"
+    if code in ("yue", "zh-hk", "cantonese"):
+        return "yue"
+    if code in ("zho", "zh", "cmn", "mandarin"):
+        # Detect common Cantonese-specific characters (嘅, 唔, 係, 佢, 啲, 咗, 喺, 嚟)
+        if any(ch in text for ch in "嘅唔係佢啲咗喺嚟冇咁嗰"):
+            return "yue"
+        return "zh"
+    if code in ("eng", "en"):
+        return "en"
+    return "zh" if has_cjk else "en"
+
+
+class ElevenLabsTTSClient:
+    """Optional low-latency spoken English TTS via ElevenLabs (`eleven_flash_v2_5`)."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        voice_id: str = "21m00Tcm4TlvDq8ikWAM",
+        model_id: str = "eleven_flash_v2_5",
+    ) -> None:
+        self._api_key = api_key
+        self._voice_id = voice_id
+        self._model_id = model_id
+        self._http: httpx.AsyncClient | None = None
+
+    @property
+    def available(self) -> bool:
+        return bool(self._api_key)
+
+    async def start(self) -> None:
+        if self._api_key and self._http is None:
+            self._http = httpx.AsyncClient(
+                base_url="https://api.elevenlabs.io",
+                headers={"xi-api-key": self._api_key},
+                timeout=20.0,
+            )
+
+    async def close(self) -> None:
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+
+    async def synthesize(self, english_text: str) -> bytes | None:
+        if not self._api_key or not english_text.strip():
+            return None
+        if self._http is None:
+            await self.start()
+        assert self._http is not None
+        try:
+            resp = await self._http.post(
+                f"/v1/text-to-speech/{self._voice_id}",
+                params={"output_format": "mp3_44100_128"},
+                headers={"Accept": "audio/mpeg"},
+                json={
+                    "text": english_text.strip(),
+                    "model_id": self._model_id,
+                },
+            )
+            resp.raise_for_status()
+            return resp.content if len(resp.content) > 256 else None
+        except Exception as exc:
+            logger.warning("ElevenLabs TTS synthesis failed: %s", exc)
+            return None
+
+
 class TranslatorBackend(Protocol):
+    provider_name: str
+
     @property
     def status(self) -> str: ...
 
@@ -112,10 +213,10 @@ class OpenAIRealtimeTranslator:
     """
     Dual-lane OpenAI speech translator:
     - Priority lane: warm persistent WebSocket to `wss://api.openai.com/v1/realtime?model=gpt-realtime`
-      streaming rolling deltas (`is_final: false`) and final translations (`is_final: true`).
-    - Background lane: stateless `POST /v1/chat/completions` (`gpt-audio-mini`) so delayed non-locked
-      speakers never contend with the priority Realtime WebSocket.
+    - Background lane: stateless `POST /v1/chat/completions` (`gpt-audio-mini`)
     """
+
+    provider_name = "openai"
 
     def __init__(
         self,
@@ -156,7 +257,6 @@ class OpenAIRealtimeTranslator:
             headers={"Authorization": f"Bearer {self._api_key}"},
             timeout=25.0,
         )
-        # Warm up Realtime WebSocket in the background so local port 8765 binds immediately
         asyncio.create_task(self._warm_connect(), name="openai-realtime-warmup")
 
     async def _warm_connect(self) -> None:
@@ -165,7 +265,7 @@ class OpenAIRealtimeTranslator:
                 await self._ensure_ws()
         except Exception as exc:
             logger.warning("Initial GPT Realtime connect failed (will retry on demand): %s", exc)
-            self._status = "degraded"
+            await self._set_status("degraded")
 
     async def close(self) -> None:
         async with self._ws_lock:
@@ -184,7 +284,7 @@ class OpenAIRealtimeTranslator:
         if self._ws is not None and self._ws.state.name == "OPEN":
             return self._ws
 
-        self._status = "connecting"
+        await self._set_status("connecting")
         url = f"wss://api.openai.com/v1/realtime?model={self._realtime_model}"
         ws = await websockets.connect(
             url,
@@ -193,7 +293,6 @@ class OpenAIRealtimeTranslator:
             ping_timeout=20,
             max_size=16 * 1024 * 1024,
         )
-        # Wait for session.created
         raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
         ev = json.loads(raw)
         if ev.get("type") == "error":
@@ -218,7 +317,6 @@ class OpenAIRealtimeTranslator:
                 }
             )
         )
-        # Consume until session.updated
         for _ in range(5):
             msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
             if msg.get("type") == "session.updated":
@@ -241,18 +339,17 @@ class OpenAIRealtimeTranslator:
         on_delta: DeltaCallback | None = None,
     ) -> TranslationResult:
         if not self._api_key:
-            return TranslationResult(source_lang="none", english_text="", latency_ms=0)
+            return TranslationResult(source_lang="none", english_text="", latency_ms=0, provider="openai")
 
         pcm24 = pcm16_16k_to_24k_normalized(pcm16, sample_rate=sample_rate)
         if not pcm24:
-            return TranslationResult(source_lang="none", english_text="", latency_ms=0)
+            return TranslationResult(source_lang="none", english_text="", latency_ms=0, provider="openai")
 
         t0 = time.perf_counter()
         async with self._ws_lock:
             for attempt in range(2):
                 try:
                     ws = await self._ensure_ws()
-                    # Clear any residual buffer and append full utterance audio
                     await ws.send(json.dumps({"type": "input_audio_buffer.clear"}))
                     b64 = base64.b64encode(pcm24).decode("ascii")
                     await ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": b64}))
@@ -266,7 +363,7 @@ class OpenAIRealtimeTranslator:
                     while True:
                         msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=20.0))
                         mtype = msg.get("type", "")
-                        if mtype == "conversation.item.created" or mtype == "conversation.item.added":
+                        if mtype in ("conversation.item.created", "conversation.item.added"):
                             item_id = (msg.get("item") or {}).get("id")
                             if item_id:
                                 created_item_ids.append(item_id)
@@ -285,7 +382,6 @@ class OpenAIRealtimeTranslator:
                         elif mtype == "error":
                             raise RuntimeError(f"Realtime turn error: {msg}")
 
-                    # Keep session stateless/fast across long conversations by pruning turn items
                     for item_id in created_item_ids:
                         try:
                             await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": item_id}))
@@ -294,8 +390,13 @@ class OpenAIRealtimeTranslator:
 
                     latency_ms = int(round((time.perf_counter() - t0) * 1000))
                     lang, english = parse_tagged_translation("".join(raw_parts))
-                    self._status = "connected"
-                    return TranslationResult(source_lang=lang, english_text=english, latency_ms=latency_ms)
+                    await self._set_status("connected")
+                    return TranslationResult(
+                        source_lang=lang,
+                        english_text=english,
+                        latency_ms=latency_ms,
+                        provider="openai",
+                    )
 
                 except Exception as exc:
                     logger.warning("GPT Realtime priority turn error (attempt %d): %s", attempt + 1, exc)
@@ -305,12 +406,11 @@ class OpenAIRealtimeTranslator:
                         except Exception:
                             pass
                         self._ws = None
-                    self._status = "degraded"
+                    await self._set_status("degraded")
                     if attempt == 1:
-                        # Fallback to REST audio model if Realtime WS dropped twice
                         return await self.translate_background(pcm16, sample_rate=sample_rate, speaker_hint=speaker_hint)
 
-        return TranslationResult(source_lang="none", english_text="", latency_ms=0)
+        return TranslationResult(source_lang="none", english_text="", latency_ms=0, provider="openai")
 
     async def translate_background(
         self,
@@ -320,17 +420,11 @@ class OpenAIRealtimeTranslator:
         speaker_hint: str = "",
     ) -> TranslationResult:
         if not self._api_key or self._http is None:
-            return TranslationResult(source_lang="none", english_text="", latency_ms=0)
+            return TranslationResult(source_lang="none", english_text="", latency_ms=0, provider="openai")
 
-        # Normalize quiet iPhone PCM16 before encoding WAV so gpt-audio-mini hears clearly
-        usable = len(pcm16) - (len(pcm16) % 2)
-        if usable == 0:
-            return TranslationResult(source_lang="none", english_text="", latency_ms=0)
-        x = np.frombuffer(pcm16[:usable], dtype="<i2").astype(np.float32) / 32768.0
-        rms = float(np.sqrt(np.mean(x * x) + 1e-10))
-        if rms > 1e-4:
-            x = np.clip(x * min(14.0, 0.12 / rms), -0.95, 0.95)
-        norm_pcm = np.clip(np.round(x * 32767.0), -32768, 32767).astype("<i2").tobytes()
+        norm_pcm = normalize_pcm16(pcm16)
+        if not norm_pcm:
+            return TranslationResult(source_lang="none", english_text="", latency_ms=0, provider="openai")
         wav_b64 = base64.b64encode(pcm16_to_wav_bytes(norm_pcm, sample_rate=sample_rate)).decode("ascii")
 
         t0 = time.perf_counter()
@@ -360,14 +454,212 @@ class OpenAIRealtimeTranslator:
             text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
             latency_ms = int(round((time.perf_counter() - t0) * 1000))
             lang, english = parse_tagged_translation(text)
-            return TranslationResult(source_lang=lang, english_text=english, latency_ms=latency_ms)
+            return TranslationResult(source_lang=lang, english_text=english, latency_ms=latency_ms, provider="openai")
         except Exception as exc:
             logger.warning("Background translation failed (%s): %s", self._background_model, exc)
-            return TranslationResult(source_lang="none", english_text="", latency_ms=int((time.perf_counter() - t0) * 1000))
+            return TranslationResult(
+                source_lang="none",
+                english_text="",
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                provider="openai",
+            )
+
+
+class ElevenLabsTranslator:
+    """
+    ElevenLabs-powered speech transcription + English translation pipeline:
+      1. ElevenLabs Scribe (`scribe_v2` / `scribe_v1` via `/v1/speech-to-text`) transcribes
+         Cantonese (`yue`), Mandarin (`zh`), and English (`en`) code-switching with high fidelity.
+      2. Pure English passes straight through (0 ms extra latency); Cantonese/Mandarin/mixed
+         transcripts are translated cleanly into idiomatic English via fast OpenAI text LLM
+         (`gpt-4o-mini`, streaming deltas supported).
+      3. Optionally pairs with `ElevenLabsTTSClient` (`eleven_flash_v2_5`) for spoken English output.
+    """
+
+    provider_name = "elevenlabs"
+
+    def __init__(
+        self,
+        *,
+        elevenlabs_api_key: str,
+        openai_api_key: str = "",
+        stt_model: str = "scribe_v2",
+        text_translate_model: str = "gpt-4o-mini",
+        on_status_change: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self._el_key = elevenlabs_api_key
+        self._oa_key = openai_api_key
+        self._stt_model = stt_model
+        self._text_model = text_translate_model
+        self._on_status_change = on_status_change
+        self._el_http: httpx.AsyncClient | None = None
+        self._oa_http: httpx.AsyncClient | None = None
+        self._status = "offline" if not elevenlabs_api_key else "connected"
+
+    @property
+    def status(self) -> str:
+        return self._status
+
+    async def _set_status(self, new_status: str) -> None:
+        if new_status != self._status:
+            self._status = new_status
+            if self._on_status_change is not None:
+                try:
+                    await self._on_status_change(new_status)
+                except Exception:
+                    pass
+
+    async def start(self) -> None:
+        if not self._el_key:
+            await self._set_status("offline")
+            return
+        self._el_http = httpx.AsyncClient(
+            base_url="https://api.elevenlabs.io",
+            headers={"xi-api-key": self._el_key},
+            timeout=25.0,
+        )
+        if self._oa_key:
+            self._oa_http = httpx.AsyncClient(
+                base_url="https://api.openai.com",
+                headers={"Authorization": f"Bearer {self._oa_key}"},
+                timeout=20.0,
+            )
+        await self._set_status("connected")
+        logger.info("ElevenLabs Scribe translator ready (stt=%s, text_llm=%s)", self._stt_model, self._text_model)
+
+    async def close(self) -> None:
+        if self._el_http is not None:
+            await self._el_http.aclose()
+            self._el_http = None
+        if self._oa_http is not None:
+            await self._oa_http.aclose()
+            self._oa_http = None
+        self._status = "offline"
+
+    async def _scribe_transcribe(self, pcm16: bytes, sample_rate: int) -> tuple[str, str]:
+        if self._el_http is None:
+            return "none", ""
+        norm_pcm = normalize_pcm16(pcm16)
+        if not norm_pcm:
+            return "none", ""
+        wav_bytes = pcm16_to_wav_bytes(norm_pcm, sample_rate=sample_rate)
+        resp = await self._el_http.post(
+            "/v1/speech-to-text",
+            data={"model_id": self._stt_model},
+            files={"file": ("segment.wav", wav_bytes, "audio/wav")},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        raw_text = str(data.get("text") or "").strip()
+        if not raw_text:
+            return "none", ""
+        lang = map_elevenlabs_lang(str(data.get("language_code") or ""), raw_text)
+        return lang, raw_text
+
+    async def _translate_text(
+        self,
+        source_text: str,
+        detected_lang: str,
+        *,
+        on_delta: DeltaCallback | None = None,
+    ) -> tuple[str, str]:
+        if detected_lang == "en" and not _CJK_RE.search(source_text):
+            return "en", source_text
+        if self._oa_http is None:
+            # No OpenAI text key configured: return raw transcript transparently
+            return detected_lang, source_text
+
+        resp = await self._oa_http.post(
+            "/v1/chat/completions",
+            json={
+                "model": self._text_model,
+                "temperature": 0.1,
+                "max_tokens": 200,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": TEXT_TRANSLATION_SYSTEM_PROMPT},
+                    {"role": "user", "content": f"Transcript: {source_text}"},
+                ],
+            },
+        )
+        resp.raise_for_status()
+        raw = ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        lang = detected_lang
+        english = ""
+        try:
+            parsed = json.loads(raw)
+            cand_lang = str(parsed.get("lang") or "").lower().strip()
+            if cand_lang in ("yue", "zh", "en", "mixed"):
+                lang = cand_lang
+            english = str(parsed.get("english") or "").strip()
+        except Exception:
+            lang, english = parse_tagged_translation(raw)
+        if not lang or lang == "none":
+            lang = detected_lang
+        if on_delta is not None and english:
+            await on_delta(english, lang)
+        return lang, english
+
+    async def _run_pipeline(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16_000,
+        on_delta: DeltaCallback | None = None,
+    ) -> TranslationResult:
+        t0 = time.perf_counter()
+        try:
+            detected_lang, source_text = await self._scribe_transcribe(pcm16, sample_rate)
+            if detected_lang == "none" or not source_text:
+                return TranslationResult(
+                    source_lang="none",
+                    english_text="",
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    provider="elevenlabs",
+                )
+            final_lang, english = await self._translate_text(source_text, detected_lang, on_delta=on_delta)
+            await self._set_status("connected")
+            return TranslationResult(
+                source_lang=final_lang,
+                english_text=english,
+                source_text=source_text,
+                latency_ms=int(round((time.perf_counter() - t0) * 1000)),
+                provider="elevenlabs",
+            )
+        except Exception as exc:
+            logger.warning("ElevenLabs translation pipeline error: %s", exc)
+            await self._set_status("degraded")
+            return TranslationResult(
+                source_lang="none",
+                english_text="",
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                provider="elevenlabs",
+            )
+
+    async def translate_priority(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16_000,
+        speaker_hint: str = "",
+        on_delta: DeltaCallback | None = None,
+    ) -> TranslationResult:
+        return await self._run_pipeline(pcm16, sample_rate=sample_rate, on_delta=on_delta)
+
+    async def translate_background(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16_000,
+        speaker_hint: str = "",
+    ) -> TranslationResult:
+        return await self._run_pipeline(pcm16, sample_rate=sample_rate, on_delta=None)
 
 
 class MockTranslator:
     """Fast deterministic translator for unit tests and offline demos."""
+
+    provider_name = "mock"
 
     def __init__(self) -> None:
         self._counter = 0
@@ -396,7 +688,7 @@ class MockTranslator:
         if on_delta is not None:
             await on_delta(partial, "yue")
         final = f"[offline mock #{self._counter}] Translated {dur_s:.1f}s segment for {speaker_hint or 'Speaker'}."
-        return TranslationResult(source_lang="yue", english_text=final, latency_ms=120)
+        return TranslationResult(source_lang="yue", english_text=final, latency_ms=120, provider="mock")
 
     async def translate_background(
         self,
@@ -411,4 +703,5 @@ class MockTranslator:
             source_lang="zh",
             english_text=f"[offline bg #{self._counter}] Background {dur_s:.1f}s from {speaker_hint or 'Speaker'}.",
             latency_ms=180,
+            provider="mock",
         )

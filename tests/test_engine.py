@@ -17,7 +17,7 @@ from voice_lock_m1_engine import (
     create_app,
     parse_vl1a_frame,
 )
-from voice_lock_m1_engine.translator import parse_tagged_translation
+from voice_lock_m1_engine.translator import map_elevenlabs_lang, parse_tagged_translation
 
 
 def _synth_voice(f0: float, formants: tuple[float, float, float], dur_s: float = 1.6, sr: int = 16_000) -> bytes:
@@ -55,6 +55,9 @@ def test_vl1a_binary_protocol_and_translation_parser() -> None:
     assert parse_tagged_translation("[yue] Let's get dim sum!") == ("yue", "Let's get dim sum!")
     assert parse_tagged_translation("zh: The meeting starts at 3pm.") == ("zh", "The meeting starts at 3pm.")
     assert parse_tagged_translation("[none]") == ("none", "")
+    assert map_elevenlabs_lang("zho", "佢今日唔喺度") == "yue"
+    assert map_elevenlabs_lang("zho", "我们的department大概有四间") == "mixed"
+    assert map_elevenlabs_lang("eng", "Let's grab coffee") == "en"
 
 
 def test_e2e_websocket_discovery_snippets_locking_background_and_voicebook(tmp_path: Path) -> None:
@@ -207,3 +210,40 @@ def test_e2e_websocket_discovery_snippets_locking_background_and_voicebook(tmp_p
                         break
                 assert got_vb_sync
                 assert (tmp_path / "data" / "voicebook.json").exists()
+
+
+def test_translator_switching_and_tts_endpoint(tmp_path: Path) -> None:
+    """Verify runtime /api/translator switching and /api/tts/{utterance_id}.mp3 serving."""
+    settings = EngineSettings(
+        translator_provider="mock",
+        elevenlabs_tts_enabled=True,
+        data_dir=tmp_path,
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        engine = app.state.engine
+
+        # Stub ElevenLabs TTS client so unit test runs offline
+        class _StubTTS:
+            async def synthesize(self, text: str) -> bytes:
+                return b"ID3fake-mp3-bytes-" + text.encode("utf-8")
+
+        engine._tts_client = _StubTTS()
+        engine._tts_audio["utt_demo"] = b"ID3fake-mp3-payload"
+
+        # GET /api/tts/utt_demo.mp3 returns HTTP 200 audio/mpeg
+        resp = client.get("/api/tts/utt_demo.mp3")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("audio/mpeg")
+        assert resp.content == b"ID3fake-mp3-payload"
+
+        # 404 on unknown utterance
+        assert client.get("/api/tts/nonexistent.mp3").status_code == 404
+
+        # Runtime POST /api/translator toggles provider + tts flag
+        r = client.post("/api/translator", json={"provider": "mock", "tts_enabled": False})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["translator_provider"] == "mock"
+        assert body["elevenlabs_tts_enabled"] is False
+

@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import deque
-from dataclasses import dataclass, field
+from collections import OrderedDict, deque
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -12,9 +12,15 @@ from fastapi import WebSocket
 from realtime_audio_frontend import AudioFrontend, FrontendConfig, SpeechSegment
 from voiceprint_registry import AudioSegmentInput, RegistryConfig, SnippetClip, VoicebookStore, VoiceprintRegistry
 
-from .config import EngineSettings
+from .config import EngineSettings, TranslatorProvider
 from .protocol import VL1AFrame, make_envelope, now_ms
-from .translator import MockTranslator, OpenAIRealtimeTranslator, TranslatorBackend
+from .translator import (
+    ElevenLabsTTSClient,
+    ElevenLabsTranslator,
+    MockTranslator,
+    OpenAIRealtimeTranslator,
+    TranslatorBackend,
+)
 
 logger = logging.getLogger("voice_lock_m1_engine.engine")
 
@@ -48,11 +54,11 @@ class BackgroundJob:
 
 class VoiceLockEngine:
     """
-    M1 Pro v1.0 Local Split-Compute Orchestrator:
+    M1 Pro v1.0/v1.5 Local Split-Compute Orchestrator:
       iPhone VL1A PCM16 -> AudioFrontend (GTCRN + Silero + Pyannote 3.0)
                         -> VoiceprintRegistry (3D-Speaker CAM++ + Voicebook + Snippets)
-                        -> Priority Lane (GPT Realtime streaming translations)
-                        -> Background Lane (delayed gpt-audio-mini translations)
+                        -> Priority Lane (OpenAI GPT Realtime OR ElevenLabs Scribe + LLM + optional ElevenLabs TTS)
+                        -> Background Lane (delayed non-locked speaker updates)
                         -> Broadcasts v1.0 protocol events to iPhone & Lovable Dashboard
     """
 
@@ -63,6 +69,7 @@ class VoiceLockEngine:
         frontend_config: FrontendConfig | None = None,
         registry_config: RegistryConfig | None = None,
         translator: TranslatorBackend | None = None,
+        tts_client: ElevenLabsTTSClient | None = None,
     ) -> None:
         self.settings = settings
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -72,21 +79,19 @@ class VoiceLockEngine:
         self.voicebook = VoicebookStore(self.settings.voicebook_path)
         self.registry = VoiceprintRegistry(registry_config or RegistryConfig(), voicebook=self.voicebook)
 
-        if translator is not None:
-            self.translator = translator
-        elif self.settings.offline_mock_translator or not self.settings.openai_api_key:
-            self.translator = MockTranslator()
-        else:
-            self.translator = OpenAIRealtimeTranslator(
-                api_key=self.settings.openai_api_key,
-                realtime_model=self.settings.realtime_model,
-                background_model=self.settings.background_model,
-                on_status_change=self._on_translator_status,
-            )
+        self.tts_client = tts_client or ElevenLabsTTSClient(
+            api_key=self.settings.elevenlabs_api_key,
+            voice_id=self.settings.elevenlabs_voice_id,
+            model_id=self.settings.elevenlabs_tts_model,
+        )
+        self.tts_enabled = self.settings.elevenlabs_tts_enabled and self.tts_client.available
+        self._custom_translator = translator is not None
+        self.translator: TranslatorBackend = translator or self._build_translator(self.settings.translator_provider)
 
         self._clients: dict[int, ConnectedClient] = {}
         self._locked_speaker_ids: list[str] = []
         self._snippets: dict[str, SnippetClip] = {}
+        self._tts_audio: OrderedDict[str, bytes] = OrderedDict()
         self._recent_translations: deque[dict[str, Any]] = deque(maxlen=40)
         self._recent_backgrounds: deque[dict[str, Any]] = deque(maxlen=30)
 
@@ -99,6 +104,28 @@ class VoiceLockEngine:
         self._frames_received = 0
         self._segments_processed = 0
 
+    def _build_translator(self, provider: TranslatorProvider) -> TranslatorBackend:
+        if provider == "mock" or self.settings.offline_mock_translator:
+            return MockTranslator()
+        if provider == "elevenlabs":
+            if self.settings.elevenlabs_api_key:
+                return ElevenLabsTranslator(
+                    elevenlabs_api_key=self.settings.elevenlabs_api_key,
+                    openai_api_key=self.settings.openai_api_key,
+                    stt_model=self.settings.elevenlabs_stt_model,
+                    text_translate_model=self.settings.text_translate_model,
+                    on_status_change=self._on_translator_status,
+                )
+            logger.warning("ELEVENLABS_API_KEY not set; falling back to OpenAI/Mock translator")
+        if self.settings.openai_api_key:
+            return OpenAIRealtimeTranslator(
+                api_key=self.settings.openai_api_key,
+                realtime_model=self.settings.realtime_model,
+                background_model=self.settings.background_model,
+                on_status_change=self._on_translator_status,
+            )
+        return MockTranslator()
+
     @property
     def mode(self) -> str:
         return "locked_focus" if self._locked_speaker_ids else "cold_start_discovery"
@@ -109,18 +136,22 @@ class VoiceLockEngine:
 
     async def start(self) -> None:
         await self.translator.start()
+        if self.tts_client.available:
+            await self.tts_client.start()
         self._workers = [
             asyncio.create_task(self._priority_worker(), name="priority-translator"),
             asyncio.create_task(self._background_worker(), name="background-translator"),
         ]
         logger.info(
-            "VoiceLockEngine started (session=%s, denoiser=%s, vad=%s, osd=%s, embedder=%s, translator=%s)",
+            "VoiceLockEngine started (session=%s, denoiser=%s, vad=%s, osd=%s, embedder=%s, translator=%s[%s], tts=%s)",
             self.session_id,
             self.frontend.denoiser.name,
             self.frontend.vad.name,
             self.frontend.overlap_detector.name,
             self.registry.embedder.name,
+            self.translator.provider_name,
             self.translator.status,
+            self.tts_enabled,
         )
 
     async def stop(self) -> None:
@@ -130,12 +161,44 @@ class VoiceLockEngine:
             await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
         await self.translator.close()
+        await self.tts_client.close()
 
     async def _on_translator_status(self, _status: str) -> None:
         await self.broadcast(self._session_state_envelope())
 
+    async def switch_translator(
+        self,
+        provider: TranslatorProvider | None = None,
+        *,
+        tts_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Switch translation backend (`openai` | `elevenlabs` | `mock`) or toggle ElevenLabs TTS live."""
+        if tts_enabled is not None:
+            self.tts_enabled = bool(tts_enabled) and self.tts_client.available
+
+        if provider is not None and not self._custom_translator and provider != self.translator.provider_name:
+            old = self.translator
+            new_backend = self._build_translator(provider)
+            await new_backend.start()
+            self.translator = new_backend
+            self.settings.translator_provider = provider
+            await old.close()
+            logger.info("Switched translation provider to %s (tts=%s)", self.translator.provider_name, self.tts_enabled)
+
+        await self.broadcast(self._session_state_envelope())
+        return self.state_summary()
+
     def get_snippet(self, snippet_id: str) -> SnippetClip | None:
         return self._snippets.get(snippet_id)
+
+    def get_tts_audio(self, utterance_id: str) -> bytes | None:
+        return self._tts_audio.get(utterance_id)
+
+    def _cache_tts_audio(self, utterance_id: str, audio_bytes: bytes) -> str:
+        self._tts_audio[utterance_id] = audio_bytes
+        while len(self._tts_audio) > 60:
+            self._tts_audio.popitem(last=False)
+        return f"/api/tts/{utterance_id}.mp3"
 
     def state_summary(self) -> dict[str, Any]:
         return {
@@ -147,11 +210,23 @@ class VoiceLockEngine:
             "connected_clients": [c.role for c in self._clients.values()],
             "m1_engine_status": "healthy",
             "gpt_live_status": self.translator.status,
+            "translator_provider": self.translator.provider_name,
+            "elevenlabs_tts_enabled": self.tts_enabled,
+            "available_providers": [
+                p
+                for p, ok in (
+                    ("openai", bool(self.settings.openai_api_key)),
+                    ("elevenlabs", bool(self.settings.elevenlabs_api_key)),
+                    ("mock", True),
+                )
+                if ok
+            ],
             "frames_received": self._frames_received,
             "segments_processed": self._segments_processed,
             "speakers": [sp.to_public_dict() for sp in self.registry.list_speakers()],
             "voicebook_count": len(self.voicebook.all_records()),
             "snippets_cached": len(self._snippets),
+            "tts_clips_cached": len(self._tts_audio),
         }
 
     # --- WebSocket Client Lifecycle ---
@@ -162,7 +237,6 @@ class VoiceLockEngine:
         self._clients[cid] = ConnectedClient(ws=ws, role=role)
         logger.info("Client connected (role=%s, total=%d)", role, len(self._clients))
 
-        # Send full current snapshot to the newly connected client
         await self._send_one(ws, self._session_state_envelope())
         await self._send_one(
             ws,
@@ -204,12 +278,11 @@ class VoiceLockEngine:
         if client is not None:
             logger.info("Client disconnected (role=%s, total=%d)", client.role, len(self._clients))
             if client.role == "iphone":
-                # Flush any final buffered speech segment when iPhone stops streaming
                 await self.flush_audio()
         if self.iphone_connected != was_iphone:
             await self.broadcast(self._session_state_envelope())
 
-    # --- Inbound Binary Audio Path (iPhone VL1A -> Frontend -> Registry -> Translation) ---
+    # --- Inbound Binary Audio Path ---
 
     async def handle_vl1a_frame(self, frame: VL1AFrame) -> None:
         self._frames_received += 1
@@ -241,7 +314,6 @@ class VoiceLockEngine:
         )
         ingest_res = await asyncio.to_thread(self.registry.ingest, seg_input)
 
-        # Broadcast any discovery / update / snippet events from VoiceprintRegistry
         for ev in ingest_res.events:
             payload = dict(ev.payload)
             if ev.event == "speaker_discovered":
@@ -250,7 +322,6 @@ class VoiceLockEngine:
                 payload["is_locked"] = is_locked
                 payload["lane"] = "priority" if is_locked else ("background" if self._locked_speaker_ids else "active")
             elif ev.event == "speaker_updated":
-                # If a locked speaker ID was merged into a survivor, migrate the lock cleanly
                 merged_from = payload.get("merged_from") or []
                 survivor_id = str(payload["speaker_id"])
                 if merged_from:
@@ -273,10 +344,8 @@ class VoiceLockEngine:
 
             await self.broadcast(make_envelope(ev.event, self.session_id, payload))
 
-        # Decide translation routing: Priority Lane vs Delayed Background Lane
         speaker_id = ingest_res.speaker_id
         if seg.is_overlap and self._locked_speaker_ids:
-            # Even during overlap, score against locked priority speakers so we don't drop locked speech
             target_match = await asyncio.to_thread(
                 self.registry.score_targets,
                 seg.pcm16,
@@ -287,7 +356,7 @@ class VoiceLockEngine:
             if target_match.is_target_match and target_match.best_speaker_id is not None:
                 speaker_id = target_match.best_speaker_id
             else:
-                return  # Non-locked cross-talk: skip real-time translation
+                return
         elif seg.is_overlap:
             return
 
@@ -362,6 +431,7 @@ class VoiceLockEngine:
                             "english_text": partial_text,
                             "is_final": False,
                             "latency_ms": elapsed_ms,
+                            "translator_provider": self.translator.provider_name,
                         },
                     )
                     await self.broadcast(env)
@@ -374,19 +444,30 @@ class VoiceLockEngine:
                 )
                 if res.english_text and res.source_lang != "none":
                     self._update_speaker_lang(job.speaker_id, res.source_lang)
-                    env = make_envelope(
-                        "translation_update",
-                        self.session_id,
-                        {
-                            "utterance_id": job.utterance_id,
-                            "speaker_id": job.speaker_id,
-                            "lane": lane,
-                            "source_lang": res.source_lang,
-                            "english_text": res.english_text,
-                            "is_final": True,
-                            "latency_ms": res.latency_ms,
-                        },
-                    )
+
+                    # Optional ElevenLabs Flash v2.5 spoken English synthesis (v1.5 audio output)
+                    tts_url: str | None = None
+                    if self.tts_enabled:
+                        audio_bytes = res.tts_audio_bytes or await self.tts_client.synthesize(res.english_text)
+                        if audio_bytes:
+                            tts_url = self._cache_tts_audio(job.utterance_id, audio_bytes)
+
+                    payload: dict[str, Any] = {
+                        "utterance_id": job.utterance_id,
+                        "speaker_id": job.speaker_id,
+                        "lane": lane,
+                        "source_lang": res.source_lang,
+                        "english_text": res.english_text,
+                        "is_final": True,
+                        "latency_ms": res.latency_ms,
+                        "translator_provider": res.provider,
+                    }
+                    if res.source_text:
+                        payload["source_text"] = res.source_text
+                    if tts_url:
+                        payload["tts_audio_url"] = tts_url
+
+                    env = make_envelope("translation_update", self.session_id, payload)
                     self._recent_translations.append(env)
                     await self.broadcast(env)
             except asyncio.CancelledError:
@@ -411,19 +492,19 @@ class VoiceLockEngine:
                 if res.english_text and res.source_lang != "none":
                     self._update_speaker_lang(job.speaker_id, res.source_lang)
                     delay_s = round(time.monotonic() - job.enqueued_at, 1)
-                    env = make_envelope(
-                        "background_update",
-                        self.session_id,
-                        {
-                            "utterance_id": job.utterance_id,
-                            "speaker_id": job.speaker_id,
-                            "lane": "background",
-                            "buffer_delay_s": delay_s,
-                            "source_lang": res.source_lang,
-                            "english_text": res.english_text,
-                            "is_final": True,
-                        },
-                    )
+                    payload: dict[str, Any] = {
+                        "utterance_id": job.utterance_id,
+                        "speaker_id": job.speaker_id,
+                        "lane": "background",
+                        "buffer_delay_s": delay_s,
+                        "source_lang": res.source_lang,
+                        "english_text": res.english_text,
+                        "is_final": True,
+                        "translator_provider": res.provider,
+                    }
+                    if res.source_text:
+                        payload["source_text"] = res.source_text
+                    env = make_envelope("background_update", self.session_id, payload)
                     self._recent_backgrounds.append(env)
                     await self.broadcast(env)
             except asyncio.CancelledError:
@@ -440,7 +521,7 @@ class VoiceLockEngine:
         if sp is not None and lang not in sp.detected_langs:
             sp.detected_langs.append(lang)
 
-    # --- Inbound JSON Control Events (iPhone & Lovable Dashboard -> Engine) ---
+    # --- Inbound JSON Control Events ---
 
     async def handle_control_event(self, message: dict[str, Any]) -> None:
         event = str(message.get("event", ""))
@@ -452,7 +533,6 @@ class VoiceLockEngine:
                 return
             if sp_id not in self._locked_speaker_ids:
                 if len(self._locked_speaker_ids) >= self.settings.max_locked:
-                    # Keep max_locked (2) strictly enforced by rejecting or replacing oldest
                     self._locked_speaker_ids.pop(0)
                 self._locked_speaker_ids.append(sp_id)
             await self.broadcast(self._session_state_envelope())
@@ -491,12 +571,19 @@ class VoiceLockEngine:
             ev = self.registry.set_preselected(vb_ids)
             await self.broadcast(make_envelope(ev.event, self.session_id, dict(ev.payload)))
 
+        elif event == "set_translator":
+            raw_p = payload.get("provider")
+            provider: TranslatorProvider | None = raw_p if raw_p in ("openai", "elevenlabs", "mock") else None
+            tts_flag = payload.get("tts_enabled")
+            await self.switch_translator(provider, tts_enabled=bool(tts_flag) if tts_flag is not None else None)
+
         elif event == "reset_session":
             async with self._audio_lock:
                 self.frontend.reset()
                 self.registry.reset_session()
                 self._locked_speaker_ids.clear()
                 self._snippets.clear()
+                self._tts_audio.clear()
                 self._recent_translations.clear()
                 self._recent_backgrounds.clear()
             await self.broadcast(self._session_state_envelope())
@@ -517,6 +604,8 @@ class VoiceLockEngine:
                 "iphone_connected": self.iphone_connected,
                 "m1_engine_status": "healthy",
                 "gpt_live_status": self.translator.status,
+                "translator_provider": self.translator.provider_name,
+                "elevenlabs_tts_enabled": self.tts_enabled,
             },
         )
 

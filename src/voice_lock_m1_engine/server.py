@@ -7,15 +7,21 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from realtime_audio_frontend import FrontendConfig
 from voiceprint_registry import RegistryConfig
 
-from .config import EngineSettings
+from .config import EngineSettings, TranslatorProvider
 from .engine import VoiceLockEngine
 from .protocol import parse_vl1a_frame
-from .translator import TranslatorBackend
+from .translator import ElevenLabsTTSClient, TranslatorBackend
 
 logger = logging.getLogger("voice_lock_m1_engine.server")
+
+
+class TranslatorConfigRequest(BaseModel):
+    provider: TranslatorProvider | None = None
+    tts_enabled: bool | None = None
 
 
 def create_app(
@@ -24,6 +30,7 @@ def create_app(
     frontend_config: FrontendConfig | None = None,
     registry_config: RegistryConfig | None = None,
     translator: TranslatorBackend | None = None,
+    tts_client: ElevenLabsTTSClient | None = None,
 ) -> FastAPI:
     cfg = settings or EngineSettings.from_env()
     engine = VoiceLockEngine(
@@ -31,6 +38,7 @@ def create_app(
         frontend_config=frontend_config,
         registry_config=registry_config,
         translator=translator,
+        tts_client=tts_client,
     )
 
     @asynccontextmanager
@@ -41,7 +49,7 @@ def create_app(
         finally:
             await engine.stop()
 
-    app = FastAPI(title="Voice·Lock M1 Engine", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="Voice·Lock M1 Engine", version="1.1.0", lifespan=lifespan)
     app.state.engine = engine
 
     app.add_middleware(
@@ -60,6 +68,11 @@ def create_app(
     async def api_state() -> dict[str, Any]:
         return engine.state_summary()
 
+    @app.post("/api/translator")
+    async def api_switch_translator(body: TranslatorConfigRequest) -> dict[str, Any]:
+        state = await engine.switch_translator(body.provider, tts_enabled=body.tts_enabled)
+        return {"ok": True, **state}
+
     @app.get("/api/snippets/{snippet_filename}")
     async def get_snippet(snippet_filename: str) -> Response:
         snippet_id = snippet_filename[:-4] if snippet_filename.endswith(".wav") else snippet_filename
@@ -72,6 +85,21 @@ def create_app(
             headers={
                 "Cache-Control": "no-store",
                 "Content-Disposition": f'inline; filename="{clip.snippet_id}.wav"',
+            },
+        )
+
+    @app.get("/api/tts/{utterance_filename}")
+    async def get_tts(utterance_filename: str) -> Response:
+        utterance_id = utterance_filename[:-4] if utterance_filename.endswith(".mp3") else utterance_filename
+        audio = engine.get_tts_audio(utterance_id)
+        if audio is None:
+            raise HTTPException(status_code=404, detail=f"TTS clip not found: {utterance_id}")
+        return Response(
+            content=audio,
+            media_type="audio/mpeg",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'inline; filename="{utterance_id}.mp3"',
             },
         )
 
