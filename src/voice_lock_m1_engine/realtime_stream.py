@@ -82,6 +82,8 @@ class BaseContinuousStream:
         self._status = "offline" if not api_key else "connecting"
         self._closed = False
         self._muted = False
+        self._pending_pcm24: bytearray = bytearray()
+        self._max_pending_bytes = 24_000 * 2 * 2  # ~2s @ 24 kHz during reconnect
 
         # Live utterance accumulator
         self._out_buf: list[str] = []
@@ -173,15 +175,29 @@ class BaseContinuousStream:
                 self._first_speech_frame_at = now
             self._last_speech_frame_at = now
 
-        b64 = base64.b64encode(pcm24).decode("ascii")
         async with self._send_lock:
             ws = self._ws
             if ws is None or ws.close_code is not None:
+                # Buffer briefly while reconnecting so captions don't hard-drop
+                self._pending_pcm24.extend(pcm24)
+                if len(self._pending_pcm24) > self._max_pending_bytes:
+                    overflow = len(self._pending_pcm24) - self._max_pending_bytes
+                    del self._pending_pcm24[:overflow]
                 return
             try:
-                await ws.send(json.dumps(self._append_event_payload(b64)))
+                if self._pending_pcm24:
+                    pending = bytes(self._pending_pcm24)
+                    self._pending_pcm24.clear()
+                    # Flush pending in 200ms chunks
+                    for off in range(0, len(pending), 9600):
+                        await ws.send(
+                            json.dumps(self._append_event_payload(base64.b64encode(pending[off : off + 9600]).decode("ascii")))
+                        )
+                await ws.send(json.dumps(self._append_event_payload(base64.b64encode(pcm24).decode("ascii"))))
             except Exception as exc:
                 logger.debug("Continuous stream send error (%s): %s", self.model_name, exc)
+                self._ws = None
+                self._pending_pcm24.extend(pcm24)
 
     def _current_latency_ms(self) -> int:
         now = time.monotonic()
@@ -275,8 +291,19 @@ class BaseContinuousStream:
             et = msg.get("type", "")
             if et == "error":
                 err = msg.get("error") or {}
-                if err.get("code") != "input_audio_rate_limit_exceeded":
+                code = err.get("code")
+                if code == "input_audio_rate_limit_exceeded":
+                    logger.debug("Continuous stream rate-limit drop (%s) — skipping excess audio", self.model_name)
+                else:
                     logger.warning("Continuous stream error (%s): %s", self.model_name, err)
+            elif et == "session.closed":
+                logger.info("Continuous stream session.closed (%s) — reconnecting", self.model_name)
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                self._ws = None
+                continue
             elif et == "session.input_transcript.delta":
                 delta = msg.get("delta") or ""
                 if delta:

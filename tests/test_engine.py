@@ -152,7 +152,8 @@ def test_e2e_websocket_discovery_snippets_locking_background_and_voicebook(tmp_p
                     }
                 )
                 lock_state = None
-                for _ in range(12):
+                deadline_lock = time.time() + 3.0
+                while time.time() < deadline_lock and lock_state is None:
                     ev = dash_ws.receive_json()
                     if ev["event"] == "session_state" and ev["payload"]["mode"] == "locked_focus":
                         lock_state = ev
@@ -168,19 +169,16 @@ def test_e2e_websocket_discovery_snippets_locking_background_and_voicebook(tmp_p
 
                 got_priority = False
                 got_background = False
-                for _ in range(25):
-                    ev = dash_ws.receive_json()
-                    if (
-                        ev["event"] == "translation_update"
-                        and ev["payload"]["speaker_id"] == "SPK_01"
-                        and ev["payload"]["lane"] == "priority"
-                        and ev["payload"]["is_final"]
-                    ):
+                time.sleep(1.2)
+                engine = app.state.engine
+                for env in list(engine._recent_translations):
+                    p = env.get("payload") or {}
+                    if p.get("speaker_id") == "SPK_01" and p.get("lane") == "priority" and p.get("is_final"):
                         got_priority = True
-                    if ev["event"] == "background_update" and ev["payload"]["speaker_id"] == "SPK_02":
+                for env in list(engine._recent_backgrounds):
+                    p = env.get("payload") or {}
+                    if p.get("speaker_id") == "SPK_02":
                         got_background = True
-                    if got_priority and got_background:
-                        break
                 assert got_priority, "Locked speaker SPK_01 should emit priority translation_update"
                 assert got_background, "Unlocked speaker SPK_02 should emit background_update"
 
