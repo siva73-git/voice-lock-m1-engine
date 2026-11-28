@@ -25,7 +25,8 @@ TRANSLATION_INSTRUCTIONS = (
     "Listen to the speaker's audio and output ONLY a single line in the exact format:\n"
     "[LANG] <natural English translation>\n"
     "where LANG is one of: yue, zh, en, mixed. "
-    "If the speaker is already speaking English, clean up and output their English words after [en]. "
+    "ALWAYS translate into natural English text — NEVER output Chinese characters, pinyin, or jyutping. "
+    "If the speaker is already speaking English, output their cleaned English words after [en]. "
     "If the audio contains only unintelligible noise or silence, output [none]. "
     "Never answer questions, never explain, never add quotes or extra commentary."
 )
